@@ -871,7 +871,10 @@ def poisci_in_izrezi_avtomatsko(slika_rgb):
     koncni_listic = _prilagodi_locljivost_listica(poravnan_listic)
 
     norm_oglisca = [
-        [float(np.clip(x / w, 0.0, 1.0)), float(np.clip(y / h, 0.0, 1.0))]
+        [
+            float(np.clip(x / max(1, w - 1), 0.0, 1.0)),
+            float(np.clip(y / max(1, h - 1), 0.0, 1.0)),
+        ]
         for x, y in pts1
     ]
     return koncni_listic, norm_oglisca, dejanska_maska
@@ -886,7 +889,10 @@ def poisci_in_izrezi_avtomatsko_predpomnjeno(kljuc_slike, _slika_rgb):
 def izrezi_listic_rocno(slika_rgb, norm_oglisca):
     """Perspektivni izrez za ročni način iz 4 ročno nastavljenih oglišč."""
     h, w = slika_rgb.shape[:2]
-    tocke = np.array([[float(pt[0]) * w, float(pt[1]) * h] for pt in norm_oglisca], dtype=np.float32)
+    tocke = np.array(
+        [[float(pt[0]) * max(1, w - 1), float(pt[1]) * max(1, h - 1)] for pt in norm_oglisca],
+        dtype=np.float32,
+    )
     pts1 = uredi_oglisca(tocke)
 
     # Varnost pred popolnoma prekrivajočimi se ali kolinearnimi oglišči
@@ -897,11 +903,11 @@ def izrezi_listic_rocno(slika_rgb, norm_oglisca):
 
     sirina_a = np.linalg.norm(spodaj_desno - spodaj_levo)
     sirina_b = np.linalg.norm(zgoraj_desno - zgoraj_levo)
-    max_sirina = max(int(sirina_a), int(sirina_b), 50)
+    max_sirina = max(int(round(max(sirina_a, sirina_b))) + 1, 50)
 
     visina_a = np.linalg.norm(zgoraj_desno - spodaj_desno)
     visina_b = np.linalg.norm(zgoraj_levo - spodaj_levo)
-    max_visina = max(int(visina_a), int(visina_b), 50)
+    max_visina = max(int(round(max(visina_a, visina_b))) + 1, 50)
 
     pts2 = np.float32([
         [0, 0],
@@ -912,7 +918,11 @@ def izrezi_listic_rocno(slika_rgb, norm_oglisca):
     try:
         matrika = cv2.getPerspectiveTransform(pts1, pts2)
         poravnan_rgb = cv2.warpPerspective(
-            slika_rgb, matrika, (max_sirina, max_visina), flags=cv2.INTER_LINEAR
+            slika_rgb,
+            matrika,
+            (max_sirina, max_visina),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REPLICATE,
         )
     except cv2.error:
         poravnan_rgb = slika_rgb.copy()
@@ -1255,11 +1265,15 @@ def analiziraj_kapljice(izoliran_rgba, standardna_dimenzija=True, min_velikost_p
     okolica_vel = max(11, int(round(13 * faktor_loc)) | 1)
     jedro_okolica = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (okolica_vel, okolica_vel))
     lokalni_vrh = cv2.dilate(signal_pad, jedro_okolica, borderType=cv2.BORDER_REPLICATE)
+    jedro_drobni = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    lokalni_vrh_drobni = cv2.dilate(signal_pad, jedro_drobni, borderType=cv2.BORDER_REPLICATE)
     gladko_ozko = cv2.GaussianBlur(signal_pad, (0, 0), sigmaX=1.1 * faktor_loc)
     gladko_rob = cv2.GaussianBlur(signal_pad, (0, 0), sigmaX=1.3 * faktor_loc)
 
     # Rob na 56 % lokalnega maksimuma odreže zunanjo avro in prepreči mostičke med kapljicami
     ni_zunanji_halo = (signal >= 0.56 * lokalni_vrh) | je_absolutno_moder
+    # Nežen lokalni rez (35 % vrha v oknu 5x5) prepreči napihovanje drobnih pik ob interpolaciji
+    ni_halo_drobni = (signal >= 0.35 * lokalni_vrh_drobni) | je_absolutno_moder
     maska_jedra = np.where((signal >= prag_jedro) & ni_zunanji_halo, 255, 0).astype(np.uint8)
 
     # Drobni odtisi morajo biti pravi lokalni vrhovi (signal > gladko_ozko)
@@ -1268,7 +1282,8 @@ def analiziraj_kapljice(izoliran_rgba, standardna_dimenzija=True, min_velikost_p
     maska_drobna = np.where(
         (signal >= prag_drobni)
         & (signal >= gladko_ozko * 1.01)
-        & ((dog_drobni >= prag_dog) | (dog_srednji >= (prag_dog * 1.45))),
+        & ((dog_drobni >= prag_dog) | (dog_srednji >= (prag_dog * 1.45)))
+        & ni_halo_drobni,
         255,
         0,
     ).astype(np.uint8)
@@ -1278,7 +1293,8 @@ def analiziraj_kapljice(izoliran_rgba, standardna_dimenzija=True, min_velikost_p
     maska_podolgovata = np.where(
         (smerni_odziv >= prag_podolgovati)
         & (signal >= prag_drobni)
-        & (signal >= gladko_rob * 1.00),
+        & (signal >= gladko_rob * 1.00)
+        & ni_halo_drobni,
         255,
         0,
     ).astype(np.uint8)
@@ -1329,7 +1345,18 @@ def analiziraj_kapljice(izoliran_rgba, standardna_dimenzija=True, min_velikost_p
     else:
         min_povrsina_px = float(min_velikost_px)
 
+    # Referenčni signal polnega jedra za izločanje podpikselsko razmazanih pik (< 50 μm)
+    ref_jedro_sig = None
+    if standardna_dimenzija and min_povrsina_px > 1.5:
+        mocni_piksli = signal[veljavni_indeksi & (signal >= (prag_jedro * 2.5))]
+        if mocni_piksli.size >= 40:
+            ref_jedro_sig = float(
+                np.clip(np.percentile(mocni_piksli, 90), 110.0 * skala, 220.0 * skala)
+            )
+
     prag_vecji_komp = int(round(12.0 * (faktor_loc ** 2)))
+    min_dolzina_podolgovat = max(3, int(round(2.0 * faktor_loc)))
+    jedro_razsiritve = np.ones((3, 3), dtype=np.uint8)
     st_oznak, oznake, statistika, _ = cv2.connectedComponentsWithStats(surova_maska, connectivity=8)
 
     veljavne_oznake = np.zeros(st_oznak, dtype=bool)
@@ -1345,7 +1372,7 @@ def analiziraj_kapljice(izoliran_rgba, standardna_dimenzija=True, min_velikost_p
 
         daljsa_k = max(sirina_komp, visina_komp)
         krajsa_k = max(1, min(sirina_komp, visina_komp))
-        je_podolgovat = (daljsa_k >= 3) and ((daljsa_k / float(krajsa_k)) >= 2.2)
+        je_podolgovat = (daljsa_k >= min_dolzina_podolgovat) and ((daljsa_k / float(krajsa_k)) >= 2.2)
 
         if not (
             povrsina >= min_povrsina_px
@@ -1353,8 +1380,40 @@ def analiziraj_kapljice(izoliran_rgba, standardna_dimenzija=True, min_velikost_p
         ):
             continue
 
+        komp_maska = oznake[y0 : y0 + visina_komp, x0 : x0 + sirina_komp] == i
+
+        # Fotometrična zaščita: podpikselsko razmazana 1–2 px pika ima nizko efektivno površino,
+        # medtem ko fizično širši bledi odtisi (≥ 50 μm) preidejo prek pogoja FWHM.
+        if (
+            standardna_dimenzija
+            and (not je_podolgovat)
+            and (min_povrsina_px > 1.5)
+            and (povrsina < prag_vecji_komp)
+            and (ref_jedro_sig is not None)
+        ):
+            y1_e = max(0, y0 - 1)
+            y2_e = min(h, y0 + visina_komp + 1)
+            x1_e = max(0, x0 - 1)
+            x2_e = min(w, x0 + sirina_komp + 1)
+            oz_okno = oznake[y1_e:y2_e, x1_e:x2_e]
+            sig_okno = signal[y1_e:y2_e, x1_e:x2_e]
+            komp_v_oknu = (oz_okno == i).astype(np.uint8)
+            razsirjena = (cv2.dilate(komp_v_oknu, jedro_razsiritve) > 0) & (
+                (oz_okno == 0) | (oz_okno == i)
+            )
+            sig_polni = sig_okno[razsirjena & (sig_okno >= prag_drobni)]
+            efektivna_povrsina = float(np.sum(sig_polni)) / ref_jedro_sig
+            vrh_komp = float(np.max(sig_polni)) if sig_polni.size else 0.0
+            fwhm_px = int(np.sum(sig_polni >= (0.50 * vrh_komp)))
+            je_sirok_bled_odtis = (
+                fwhm_px >= max(4, int(math.ceil(min_povrsina_px * 1.4)))
+                and daljsa_k >= 3
+                and krajsa_k >= 3
+            )
+            if efektivna_povrsina < (min_povrsina_px * 0.90) and not je_sirok_bled_odtis:
+                continue
+
         if ima_barvni_kontrast:
-            komp_maska = oznake[y0 : y0 + visina_komp, x0 : x0 + sirina_komp] == i
             barva_izsek = padec_barva[y0 : y0 + visina_komp, x0 : x0 + sirina_komp]
             if povrsina >= prag_vecji_komp:
                 if float(np.mean(barva_izsek[komp_maska])) < prag_barva_komp:
