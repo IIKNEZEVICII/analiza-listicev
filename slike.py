@@ -1438,8 +1438,13 @@ def analiziraj_kapljice(izoliran_rgba, standardna_dimenzija=True, min_velikost_p
     filtrirana_maska = np.where(veljavne_oznake[oznake], 255, 0).astype(np.uint8)
     pokritost_proc = round((povrsina_kapljic_px / skupni_piksli) * 100.0, 2)
     odtisi_na_cm2 = round(stevilo_odtisov / STANDARDNA_POVRSINA_CM2, 2) if standardna_dimenzija else None
+    um_na_px = (
+        round((STANDARDNA_DOLZINA_MM * 1000.0) / daljsa_stran_px, 1)
+        if standardna_dimenzija
+        else None
+    )
 
-    return filtrirana_maska, stevilo_odtisov, odtisi_na_cm2, pokritost_proc
+    return filtrirana_maska, stevilo_odtisov, odtisi_na_cm2, pokritost_proc, um_na_px
 
 
 @st.cache_data(max_entries=8, show_spinner=False)
