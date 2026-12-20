@@ -9,10 +9,8 @@ from PIL import Image, ImageOps
 import streamlit as st
 import streamlit.components.v1 as components
 
-# Konstante za standardni listič (76 x 22 mm)
+# Konstante za standardno dolžino lističa (76 mm)
 STANDARDNA_DOLZINA_MM = 76.0
-STANDARDNA_SIRINA_MM = 22.0
-STANDARDNA_POVRSINA_CM2 = (STANDARDNA_DOLZINA_MM * STANDARDNA_SIRINA_MM) / 100.0
 MIN_PREMER_STANDARD_UM = 50.0
 PRIVZETA_OBCUTLJIVOST_STANDARD = 75.0
 
@@ -777,7 +775,7 @@ def _odstrani_senco_po_konturi(slika_rgb, alpha_kanal, zacetna_maska, pts1, max_
 def poisci_in_izrezi_avtomatsko(slika_rgb):
     """
     Izolira listič po njegovi dejanski konturi z rembg (u2net), po obodu odstrani zunanjo
-    senco ter celotno konturo minimalno skrči navznoter (0,8 % krajše stranice ≈ 0,18 mm).
+    senco ter celotno konturo minimalno skrči navznoter (0,8 % krajše stranice).
     Vrne: (koncni_listic_rgba, norm_oglisca, dejanska_maska_izreza)
     """
     h, w = slika_rgb.shape[:2]
@@ -1133,7 +1131,7 @@ def _smerni_blackhat_za_doline(signal, dolzina=13):
 
 def analiziraj_kapljice(izoliran_rgba, standardna_dimenzija=True, min_velikost_px=1, obcutljivost=None):
     """
-    Zazna velike, zelo majhne (nad 50 μm pri standardnih dimenzijah) in tanke podolgovate
+    Zazna velike, zelo majhne (nad 50 μm pri standardni dolžini 76 mm) in tanke podolgovate
     odtise po celotni površini izrezanega lističa vse do zadnjega roba dejanske konture.
     Standardni način in nestandardni način pri občutljivosti 75 % uporabljata enake pragove.
     """
@@ -1146,7 +1144,6 @@ def analiziraj_kapljice(izoliran_rgba, standardna_dimenzija=True, min_velikost_p
 
     h, w = slika_rgb.shape[:2]
     daljsa_stran_px = float(max(w, h))
-    krajsa_stran_px = float(min(w, h))
     faktor_loc = float(np.clip(daljsa_stran_px / float(MIN_STANDARDNA_DOLZINA_PX), 1.0, 2.5))
 
     # 1. Polna maska dejanske konture izrezanega lističa (brez dodatnega izključevanja roba)
@@ -1336,15 +1333,15 @@ def analiziraj_kapljice(izoliran_rgba, standardna_dimenzija=True, min_velikost_p
                 if je_temna_luknja:
                     cv2.drawContours(surova_maska, konture, idx, 255, thickness=-1)
 
- # 6. Filtriranje po velikosti (natančen prag 50 μm za standardni listič) in barvna potrditev
+    # 6. Filtriranje po velikosti (natančen prag 50 μm glede na standardno dolžino 76 mm) in barvna potrditev
     if standardna_dimenzija:
-        px_na_mm_x = daljsa_stran_px / STANDARDNA_DOLZINA_MM
-        px_na_mm_y = krajsa_stran_px / STANDARDNA_SIRINA_MM
+        px_na_mm = daljsa_stran_px / STANDARDNA_DOLZINA_MM
         premer_mm = MIN_PREMER_STANDARD_UM / 1000.0
-        teoreticna_povrsina_px = math.pi * ((premer_mm / 2.0) ** 2) * px_na_mm_x * px_na_mm_y
+        teoreticna_povrsina_px = math.pi * ((premer_mm / 2.0) ** 2) * (px_na_mm ** 2)
         # Faktor 0.85 upošteva diskretizacijo roba 50 μm kapljice na mreži pikslov
         min_povrsina_px = max(1.0, round(teoreticna_povrsina_px * 0.85, 2))
     else:
+        px_na_mm = None
         min_povrsina_px = float(min_velikost_px)
 
     # Referenčni signal polnega jedra za izločanje podpikselsko razmazanih pik (< 50 μm)
@@ -1437,12 +1434,17 @@ def analiziraj_kapljice(izoliran_rgba, standardna_dimenzija=True, min_velikost_p
 
     filtrirana_maska = np.where(veljavne_oznake[oznake], 255, 0).astype(np.uint8)
     pokritost_proc = round((povrsina_kapljic_px / skupni_piksli) * 100.0, 2)
-    odtisi_na_cm2 = round(stevilo_odtisov / STANDARDNA_POVRSINA_CM2, 2) if standardna_dimenzija else None
-    um_na_px = (
-        round((STANDARDNA_DOLZINA_MM * 1000.0) / daljsa_stran_px, 1)
-        if standardna_dimenzija
-        else None
-    )
+    if standardna_dimenzija and px_na_mm is not None and px_na_mm > 0:
+        dejanska_povrsina_cm2 = skupni_piksli / ((px_na_mm ** 2) * 100.0)
+        odtisi_na_cm2 = (
+            round(stevilo_odtisov / dejanska_povrsina_cm2, 2)
+            if dejanska_povrsina_cm2 > 0
+            else None
+        )
+        um_na_px = round((STANDARDNA_DOLZINA_MM * 1000.0) / daljsa_stran_px, 1)
+    else:
+        odtisi_na_cm2 = None
+        um_na_px = None
 
     return filtrirana_maska, stevilo_odtisov, odtisi_na_cm2, pokritost_proc, um_na_px
 
