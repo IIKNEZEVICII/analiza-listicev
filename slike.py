@@ -625,7 +625,10 @@ def _odstrani_senco_po_konturi(slika_rgb, alpha_kanal, zacetna_maska, pts1, max_
         borderValue=0,
     )
 
-    dist_od_roba = cv2.distanceTransform((poravnan_maska > 127).astype(np.uint8), cv2.DIST_L2, 5)
+    maska_pad = cv2.copyMakeBorder(
+        (poravnan_maska > 127).astype(np.uint8), 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0
+    )
+    dist_od_roba = cv2.distanceTransform(maska_pad, cv2.DIST_L2, 5)[1:-1, 1:-1]
     max_dist = float(dist_od_roba.max())
     if max_dist < 8.0:
         return zacetna_maska
@@ -699,7 +702,7 @@ def _odstrani_senco_po_konturi(slika_rgb, alpha_kanal, zacetna_maska, pts1, max_
         ozadje_razlicno = (math.hypot(bg_a - ref_a, bg_b - ref_b) > 18.0) or (abs(bg_L - ref_L) > 35.0)
 
     # Modri in temno-modri odtisi kapljic NIKOLI niso označeni kot senca
-    je_moder = ((B - R) >= 7.0) | (b_lab <= 124.0)
+    je_moder = (((B - R) >= 22.0) & (S >= 60.0)) | (b_lab <= 116.0)
 
     # 1. Zunaj maske rembg ali mehak prosojen rob
     je_zunaj = (poravnan_maska < 128) | (poravnan_alpha < 135)
@@ -708,15 +711,14 @@ def _odstrani_senco_po_konturi(slika_rgb, alpha_kanal, zacetna_maska, pts1, max_
     je_temna_senca = (~je_moder) & (L < (ref_L_mapa * 0.60)) & (L < 145.0)
 
     # 3. Nevtralna siva senca (nizka nasičenost, ni ne rumena ne modra)
-    je_siva_senca = (~je_moder) & (S < 44.0) & (b_lab <= 137.0) & (L < (ref_L_mapa * 0.90))
+    je_siva_senca = (~je_moder) & (S < 55.0) & (b_lab <= 137.0) & (L < (ref_L_mapa * 0.90))
 
-    # 4. Senca na barvi zaznanega ozadja
+    # 4. Senca ali pas na barvi dejanskega ozadja (tudi če ima ozadje rahlo hladen ton)
     if ozadje_razlicno:
         barvna_razd = np.hypot(a_lab - bg_a, b_lab - bg_b)
         je_senca_ozadja = (
-            (~je_moder)
-            & (barvna_razd < 13.0)
-            & (L <= (bg_L + 14.0))
+            (barvna_razd < 15.0)
+            & (L <= (bg_L + 18.0))
             & (b_lab < (ref_b - 14.0))
         )
     else:
@@ -1334,7 +1336,7 @@ def analiziraj_kapljice(izoliran_rgba, standardna_dimenzija=True, min_velikost_p
                 if je_temna_luknja:
                     cv2.drawContours(surova_maska, konture, idx, 255, thickness=-1)
 
-    # 6. Filtriranje po velikosti (natančen prag 50 μm za standardni listič) in barvna potrditev
+ # 6. Filtriranje po velikosti (natančen prag 50 μm za standardni listič) in barvna potrditev
     if standardna_dimenzija:
         px_na_mm_x = daljsa_stran_px / STANDARDNA_DOLZINA_MM
         px_na_mm_y = krajsa_stran_px / STANDARDNA_SIRINA_MM
