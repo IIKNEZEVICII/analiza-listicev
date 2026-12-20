@@ -613,13 +613,19 @@ if vsi_viri:
         izrezan_listic = izrezi_listic_rocno_predpomnjeno(kljuc_slike, oglisca_kljuc, slika_rgb)
         kljuc_izreza = f"rocno_{kljuc_slike}_{oglisca_kljuc}"
 
-    maska_kapljic, st_odtisov, odtisi_cm2, pokritost = analiziraj_kapljice_predpomnjeno(
+    rezultat_analize = analiziraj_kapljice_predpomnjeno(
         kljuc_izreza,
         izrezan_listic,
         standardna_dimenzija=standardna_dim,
         min_velikost_px=min_velikost_px,
         obcutljivost=obcutljivost,
     )
+    if len(rezultat_analize) == 5:
+        maska_kapljic, st_odtisov, odtisi_cm2, pokritost, um_na_px = rezultat_analize
+    else:
+        maska_kapljic, st_odtisov, odtisi_cm2, pokritost = rezultat_analize
+        daljsa_px = float(max(izrezan_listic.shape[:2]))
+        um_na_px = round(76000.0 / daljsa_px, 1) if (standardna_dim and daljsa_px > 0) else None
 
     st.divider()
 
@@ -641,10 +647,18 @@ if vsi_viri:
 
     with rezultati_kol:
         if standardna_dim:
-            m1, m2, m3 = st.columns(3)
-            m1.metric("Vsi odtisi", f"{st_odtisov}")
-            m2.metric("Odtisi / cm²", f"{odtisi_cm2}")
-            m3.metric("Pokritost", f"{pokritost} %")
+            r1_k1, r1_k2 = st.columns(2)
+            r1_k1.metric("Vsi odtisi", f"{st_odtisov}")
+            r1_k2.metric("Odtisi / cm²", f"{odtisi_cm2}")
+
+            r2_k1, r2_k2 = st.columns(2)
+            r2_k1.metric("Pokritost", f"{pokritost} %")
+            dpi_ekv = int(round(25400.0 / um_na_px)) if um_na_px else 0
+            r2_k2.metric(
+                "Ločljivost",
+                f"{um_na_px} µm/px" if um_na_px is not None else "—",
+                help=f"Ekvivalentno približno {dpi_ekv} DPI (dots per inch)",
+            )
         else:
             m1, m2 = st.columns(2)
             m1.metric("Vsi odtisi", f"{st_odtisov}")
@@ -703,13 +717,14 @@ if vsi_viri:
                         rgb_p = nalozi_sliko_rgb(kljuc_p, bajti_p)
                         avto_p, _, _ = poisci_in_izrezi_avtomatsko_predpomnjeno(kljuc_p, rgb_p)
                         _oznaci_kot_obdelano(kljuc_p)
-                        _, st_p, cm2_p, pok_p = analiziraj_kapljice_predpomnjeno(
+                        rez_p = analiziraj_kapljice_predpomnjeno(
                             f"avto_{kljuc_p}",
                             avto_p,
                             standardna_dimenzija=standardna_dim,
                             min_velikost_px=min_velikost_px,
                             obcutljivost=obcutljivost,
                         )
+                        _, st_p, cm2_p, pok_p = rez_p[:4]
                         osn_p = os.path.splitext(ime_p)[0]
                         vrstica_p = {
                             "Ime lističa": osn_p,
