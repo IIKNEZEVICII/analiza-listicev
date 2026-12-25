@@ -2,11 +2,12 @@ import base64
 import hashlib
 import io
 import math
-import os
 import tempfile
 import warnings
-from contextlib import nullcontext
-from dataclasses import dataclass
+import weakref
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -52,6 +53,19 @@ class Umeritev:
     povrsina_cm2: float
     izvirna_x: float
     izvirna_y: float
+    sirina_daljsa: bool = False
+
+    @property
+    def okvir_cm2(self):
+        return self.daljsa_mm * self.krajsa_mm / 100.0
+
+    def glede_na_masko(self, slika):
+        # Isti veljavni piksli kot pri štetju in pri izračunu pokritosti.
+        veljavni = cv2.countNonZero(_veljavna_maska(slika))
+        if not veljavni:
+            raise ValueError("Maska izreza je prazna.")
+        h, w = slika.shape[:2]
+        return replace(self, povrsina_cm2=self.okvir_cm2 * (veljavni / (h * w)))
 
     @property
     def izvirna_px_mm(self):
@@ -83,7 +97,7 @@ def umeri_listic(izvirnik, nacin, sirina_daljsa=False):
             STANDARDNA_POVRSINA_CM2,
             d / STANDARDNA_DOLZINA_MM,
             k / STANDARDNA_SIRINA_MM,
-        )
+        ).glede_na_masko(izvirnik)
     if nacin == "dolzina":
         px_na_mm = d / STANDARDNA_DOLZINA_MM
     elif nacin == "sirina":
@@ -94,7 +108,13 @@ def umeri_listic(izvirnik, nacin, sirina_daljsa=False):
     if not veljavni:
         raise ValueError("Maska izreza je prazna.")
     return Umeritev(
-        nacin, d / px_na_mm, k / px_na_mm, veljavni / (100.0 * px_na_mm**2), px_na_mm, px_na_mm
+        nacin,
+        d / px_na_mm,
+        k / px_na_mm,
+        veljavni / (100.0 * px_na_mm**2),
+        px_na_mm,
+        px_na_mm,
+        sirina_daljsa,
     )
 
 
@@ -154,8 +174,8 @@ def nalozi_sliko_rgb(kljuc_slike, _surovi_bajti):
             if velika_globina:
                 vrh = max(255, img.getextrema()[1])
             # Zapis po pasovih zniža vrh porabe med dekodiranjem velikega skena.
-            datoteka = tempfile.TemporaryFile() if w * h > 16_000_000 else nullcontext()
-            with datoteka as tmp:
+            with ExitStack() as cleanup:
+                tmp = cleanup.enter_context(tempfile.TemporaryFile()) if w * h > 16_000_000 else None
                 if tmp is None:
                     rgb = np.empty((h, w, 3), dtype=np.uint8)
                 for y in range(0, h, 256):
@@ -173,6 +193,10 @@ def nalozi_sliko_rgb(kljuc_slike, _surovi_bajti):
                 if tmp is not None:
                     tmp.flush()
                     rgb = np.memmap(tmp, dtype=np.uint8, mode="r", shape=(h, w, 3))
+                    # Pogledi na sken si delijo osnovni mmap. Ročaj datoteke na
+                    # Windows ostane živ do sprostitve zadnjega pogleda.
+                    weakref.finalize(rgb.base, tmp.close)
+                    cleanup.pop_all()
                 return rgb
 
 
@@ -635,24 +659,17 @@ sendMessage("streamlit:componentReady", { apiVersion: 1 });
 """
 
 
-@st.cache_resource
+@st.cache_resource(show_spinner=False)
+def _imenik_komponente(ime, vsebina):
+    mapa = tempfile.TemporaryDirectory(prefix="wsp_" + ime + "_")
+    (Path(mapa.name) / "index.html").write_text(vsebina, encoding="utf-8")
+    return mapa
+
+
+@st.cache_resource(show_spinner=False)
 def _pridobi_komponento_izreza():
-    komponenta_mapa = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_izrez_komponenta_v2")
-    os.makedirs(komponenta_mapa, exist_ok=True)
-    index_pot = os.path.join(komponenta_mapa, "index.html")
-    obstojece = ""
-    if os.path.exists(index_pot):
-        with open(index_pot, "r", encoding="utf-8") as f:
-            obstojece = f.read()
-    if obstojece != HTML_KODA_IZREZA:
-        with open(index_pot, "w", encoding="utf-8") as f:
-            f.write(HTML_KODA_IZREZA)
-    return components.declare_component("stirikotnik_izrez_v2", path=komponenta_mapa)
-
-
-# =====================================================================
-# OBREZOVANJE LISTIČA (DEJANSKA KONTURA + ODSTRANJEVANJE SENCE + MIN. ODREZ)
-# =====================================================================
+    mapa = _imenik_komponente("izrez", HTML_KODA_IZREZA)
+    return components.declare_component("stirikotnik_izrez_v2", path=mapa.name)
 
 
 def uredi_oglisca(tocke_pravokotnika):
@@ -677,193 +694,129 @@ def uredi_oglisca(tocke_pravokotnika):
     return np.roll(urejene, -zacetni_idx, axis=0).astype(np.float32)
 
 
-def _odstrani_senco_po_konturi(slika_rgb, alpha_kanal, zacetna_maska, pts1, max_sirina, max_visina):
+def _je_sken(rgb):
+    """Svetel ali siv rob skena. Na barvitem ozadju zahtevamo strožje dokaze za papir."""
+    h, w = rgb.shape[:2]
+    r = max(1, round(0.035 * min(w, h)))
+    rob = np.concatenate([a.reshape(-1, 3) for a in (rgb[:r], rgb[-r:], rgb[:, :r], rgb[:, -r:])])
+    return np.mean((np.ptp(rob, axis=1) < 26) & (rob.max(axis=1) > 76)) > 0.58
+
+
+def _barve(rgb, foto):
+    """Rumeni papir, vijolično-modri odtisi in posebej še temna modra na robu."""
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
+    a, b = lab[:, :, 1], lab[:, :, 2]
+    r, g, modra = cv2.split(rgb)
+    if foto:
+        # Hrast, koža in dlan imajo pogosto velik presežek rdeče nad zeleno.
+        rumena = cv2.inRange(hsv, (19, 52, 48), (46, 255, 255))
+        # Izloči tudi zeleno travo. Za potrditev modre uporabimo dovolj
+        # nasičen odtenek, da hladne sence na koži ne postanejo papir.
+        rumena[
+            (a > 134)
+            | (b < 142)
+            | (cv2.subtract(g, modra) < 25)
+            | (cv2.subtract(g, r) > 13)
+            | (r < 82)
+            | (hsv[:, :, 0] > 34)
+        ] = 0
+    else:
+        rumena = cv2.inRange(hsv, (9, 29, 33), (49, 255, 255))
+        rumena[b < 135] = 0
+    odtisi = cv2.inRange(hsv, (86, 28, 12), (164, 255, 255))
+    odtisi[(b > 125) & (cv2.subtract(modra, g) < 10)] = 0
+    temni = (
+        (modra > g)
+        & (cv2.subtract(modra, r) >= 5)
+        & (modra < 108)
+        & (cv2.subtract(modra, g) >= 4)
+        & (b <= 125)
+    )
+    odtisi[temni] = 255
+    if foto:
+        odtisi[
+            (modra < 58)
+            | (cv2.subtract(modra, g) < 24)
+            | (cv2.subtract(modra, r) < 9)
+            | (hsv[:, :, 1] < 50)
+        ] = 0
+    return rumena, odtisi
+
+
+def _sledi_odtisov(odtisi):
+    """Združi modre skupine za iskanje papirja, brez širjenja dejanskih odtisov."""
+    # Upoštevamo tudi manj gosto poškropljene konce istega lističa.
+    k = max(7, min(125, round(min(odtisi.shape) * 0.034) | 1))
+    gostota = cv2.blur(odtisi, (k, k))
+    podpora = cv2.compare(gostota, 21, cv2.CMP_GT)
+    podpora = cv2.morphologyEx(podpora, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8))
+    rezultat = np.zeros_like(odtisi)
+    for skupina in _zunanje_konture(podpora):
+        x, y, w, h = cv2.boundingRect(skupina)
+        if w * h < 0.002 * odtisi.size or min(w, h) < 7:
+            continue
+        okno = np.zeros((h, w), np.uint8)
+        cv2.drawContours(okno, [skupina], -1, 255, -1, offset=(-x, -y))
+        okno &= odtisi[y : y + h, x : x + w]
+        # Ne privežemo ovoja na osamljene piksle barvnega šuma.
+        okno = cv2.morphologyEx(okno, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        deli = _zunanje_konture(okno)
+        if deli and cv2.countNonZero(okno) > 0.16 * w * h:
+            ovoj = cv2.convexHull(np.concatenate(deli)) + np.int32([x, y])
+            cv2.fillConvexPoly(rezultat, ovoj, 255)
+    return rezultat
+
+
+def _zelo_temen_odtis(r, g, b):
+    # Pri skoraj črnem jedru je tudi razlika enega ali dveh nivojev
+    # lahko edini preostanek modrine. Uporablja se samo znotraj ovoja.
+    return (b <= 42) & (b >= r) & (b >= g)
+
+
+def _odstrani_senco_po_konturi(rgb, glavni_obris):
+    """Obnovi obod papirja iz podpornih točk, brez enakomernega odreza robov.
+
+    Ovoj premosti zareze ob temnih odtisih in ohrani poševno rezane stranice.
+    Na obodu zavrnemo le s podlago povezana nevtralna področja. Modra,
+    vijolična in zatemnjena rumena znotraj ovoja ostanejo del papirja.
     """
-    Odstrani zunanjo kontaktno in sivo senco neposredno po dejanski konturi lističa,
-    zapolni morebitne zareze od temnih robnih kapljic in vrne očiščeno masko v koordinatah izvirne slike.
-    """
-    if max_sirina < 40 or max_visina < 40:
-        return zacetna_maska
-
-    pts2 = np.float32(
-        [
-            [0, 0],
-            [max_sirina - 1, 0],
-            [max_sirina - 1, max_visina - 1],
-            [0, max_visina - 1],
-        ]
+    ovoj = cv2.convexHull(glavni_obris)
+    polna = np.zeros(rgb.shape[:2], np.uint8)
+    cv2.fillConvexPoly(polna, ovoj, 255)
+    if min(cv2.minAreaRect(ovoj)[1]) < 12:
+        return polna
+    # Senca pod papirjem je običajno nevtralna. Lokalnih temnih zaplat
+    # znotraj lističa ne odstranjujemo niti pri zelo majhni nasičenosti.
+    r, g, b = cv2.split(rgb)
+    vrh = cv2.max(cv2.max(r, g), b)
+    razpon = cv2.subtract(vrh, cv2.min(cv2.min(r, g), b))
+    modro = ((cv2.subtract(b, g) >= 4) & (b >= r)) | (cv2.subtract(b, r) >= 11)
+    rumeno = (cv2.subtract(g, b) >= 8) & (cv2.subtract(r, b) >= 8)
+    nevtralno = (razpon < 21) & ~modro & ~rumeno & ~_zelo_temen_odtis(r, g, b)
+    # Ohranimo tudi majhne črne dele odtisa. Za senco mora obstajati pas ozadja.
+    nevtralno = cv2.morphologyEx(nevtralno.astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    zunaj = cv2.copyMakeBorder(
+        ((polna == 0) | (nevtralno > 0)).astype(np.uint8), 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=1
     )
-    matrika = cv2.getPerspectiveTransform(pts1, pts2)
-
-    poravnan_rgb = cv2.warpPerspective(
-        slika_rgb,
-        matrika,
-        (max_sirina, max_visina),
-        flags=cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_REPLICATE,
+    cv2.floodFill(zunaj, None, (0, 0), 2)
+    cista = polna.copy()
+    cista[zunaj[1:-1, 1:-1] == 2] = 0
+    # Omejitev vdorov v papir. Zapiranje s pravokotnim jedrom je hitro tudi pri 1200 DPI.
+    kratka = min(cv2.minAreaRect(ovoj)[1])
+    k = max(3, min(101, round(0.095 * kratka) | 1))
+    gladka = cv2.morphologyEx(
+        cista, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0
     )
-    poravnan_alpha = cv2.warpPerspective(
-        alpha_kanal,
-        matrika,
-        (max_sirina, max_visina),
-        flags=cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=0,
-    )
-    poravnan_maska = cv2.warpPerspective(
-        zacetna_maska,
-        matrika,
-        (max_sirina, max_visina),
-        flags=cv2.INTER_NEAREST,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=0,
-    )
-
-    maska_pad = cv2.copyMakeBorder(
-        (poravnan_maska > 127).astype(np.uint8), 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0
-    )
-    dist_od_roba = cv2.distanceTransform(maska_pad, cv2.DIST_L2, 5)[1:-1, 1:-1]
-    max_dist = float(dist_od_roba.max())
-    if max_dist < 8.0:
-        return zacetna_maska
-
-    lab = cv2.cvtColor(poravnan_rgb, cv2.COLOR_RGB2LAB)
-    hsv = cv2.cvtColor(poravnan_rgb, cv2.COLOR_RGB2HSV)
-
-    L = lab[:, :, 0].astype(np.float32)
-    a_lab = lab[:, :, 1].astype(np.float32)
-    b_lab = lab[:, :, 2].astype(np.float32)
-    S = hsv[:, :, 1].astype(np.float32)
-
-    R = poravnan_rgb[:, :, 0].astype(np.float32)
-    B = poravnan_rgb[:, :, 2].astype(np.float32)
-
-    # Notranje jedro za referenčno barvo rumenega papirja (varno oddaljeno od robnih senc)
-    notranjost = dist_od_roba >= (0.35 * max_dist)
-    if np.sum(notranjost) < 50:
-        notranjost = poravnan_maska > 127
-    if np.sum(notranjost) < 50:
-        return zacetna_maska
-
-    # Varnostno preverjanje: če slika ni rumeni listič, maske ne spreminjamo
-    p85_b = float(np.percentile(b_lab[notranjost], 85))
-    if p85_b < 136.0:
-        return zacetna_maska
-
-    je_rumeno_jedro = notranjost & (b_lab >= max(136.0, p85_b - 16.0))
-    if np.sum(je_rumeno_jedro) < 30:
-        je_rumeno_jedro = notranjost
-
-    ref_L = float(np.median(L[je_rumeno_jedro]))
-    ref_a = float(np.median(a_lab[je_rumeno_jedro]))
-    ref_b = float(np.median(b_lab[je_rumeno_jedro]))
-
-    # Lokalna svetlost rumenega papirja (ščiti pred neenakomerno osvetlitvijo lističa)
-    rumeno_za_mapo = (poravnan_maska > 127) & (b_lab >= max(136.0, ref_b - 18.0)) & (L >= ref_L * 0.50)
-    if np.sum(rumeno_za_mapo) >= 50:
-        ref_L_mapa = _oceni_lokalno_ozadje(L, rumeno_za_mapo, notranjost)
-        ref_L_mapa = np.clip(ref_L_mapa, ref_L * 0.60, ref_L * 1.15)
-    else:
-        ref_L_mapa = np.full_like(L, ref_L)
-
-    # Barva ozadja neposredno zunaj lističa (za zaznavo sence na dejanski podlagi)
-    h_orig, w_orig = slika_rgb.shape[:2]
-    merilo_bg = min(1.0, 600.0 / float(max(h_orig, w_orig)))
-    if merilo_bg < 1.0:
-        s_bg = cv2.resize(
-            slika_rgb,
-            (max(16, int(round(w_orig * merilo_bg))), max(16, int(round(h_orig * merilo_bg)))),
-            interpolation=cv2.INTER_AREA,
-        )
-        m_bg = cv2.resize(
-            zacetna_maska, (s_bg.shape[1], s_bg.shape[0]), interpolation=cv2.INTER_NEAREST
-        )
-    else:
-        s_bg = slika_rgb
-        m_bg = zacetna_maska
-
-    k_zunanji = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (25, 25))
-    k_notranji = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
-    obroc_ozadja = (cv2.dilate(m_bg, k_zunanji) > 0) & (cv2.dilate(m_bg, k_notranji) == 0)
-
-    ozadje_razlicno = False
-    bg_L, bg_a, bg_b = 128.0, 128.0, 128.0
-    if np.sum(obroc_ozadja) >= 50:
-        lab_bg = cv2.cvtColor(s_bg, cv2.COLOR_RGB2LAB)
-        bg_L = float(np.median(lab_bg[:, :, 0][obroc_ozadja]))
-        bg_a = float(np.median(lab_bg[:, :, 1][obroc_ozadja]))
-        bg_b = float(np.median(lab_bg[:, :, 2][obroc_ozadja]))
-        ozadje_razlicno = (math.hypot(bg_a - ref_a, bg_b - ref_b) > 18.0) or (abs(bg_L - ref_L) > 35.0)
-
-    # Modri in temno-modri odtisi kapljic NIKOLI niso označeni kot senca
-    je_moder = (((B - R) >= 22.0) & (S >= 60.0)) | (b_lab <= 116.0)
-
-    # 1. Zunaj maske rembg ali mehak prosojen rob
-    je_zunaj = (poravnan_maska < 128) | (poravnan_alpha < 135)
-
-    # 2. Temna kontaktna senca tik pod robom papirja (temnejša od lokalnega rumenega papirja, ni modra)
-    je_temna_senca = (~je_moder) & (L < (ref_L_mapa * 0.60)) & (L < 145.0)
-
-    # 3. Nevtralna siva senca (nizka nasičenost, ni ne rumena ne modra)
-    je_siva_senca = (~je_moder) & (S < 55.0) & (b_lab <= 137.0) & (L < (ref_L_mapa * 0.90))
-
-    # 4. Senca ali pas na barvi dejanskega ozadja (tudi če ima ozadje rahlo hladen ton)
-    if ozadje_razlicno:
-        barvna_razd = np.hypot(a_lab - bg_a, b_lab - bg_b)
-        je_senca_ozadja = (barvna_razd < 15.0) & (L <= (bg_L + 18.0)) & (b_lab < (ref_b - 14.0))
-    else:
-        je_senca_ozadja = np.zeros_like(je_zunaj)
-
-    je_senca = je_zunaj | je_temna_senca | je_siva_senca | je_senca_ozadja
-
-    # Luščimo SAMO zunanjo senco, povezano z zunanjostjo lističa in znotraj 16 % krajše stranice
-    max_odrez = max(6.0, 0.16 * float(min(max_sirina, max_visina)))
-    senca_kandidat = ((poravnan_maska < 128) | (je_senca & (dist_od_roba <= max_odrez))).astype(
-        np.uint8
-    )
-    senca_pad = cv2.copyMakeBorder(senca_kandidat, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=1)
-    _, oznake_s = cv2.connectedComponents(senca_pad, connectivity=4)
-    zunanja_senca = oznake_s[1:-1, 1:-1] == oznake_s[0, 0]
-
-    cista_warp = np.where(~zunanja_senca, 255, 0).astype(np.uint8)
-
-    # Morfološko zapiranje z obrobo zapolni vbočene zareze od robnih kapljic, ne da bi vrnilo senco
-    k_glad = max(15, min(61, int(round(min(max_sirina, max_visina) * 0.14)) | 1))
-    jedro_glad = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_glad, k_glad))
-    cista_pad = cv2.copyMakeBorder(
-        cista_warp, k_glad, k_glad, k_glad, k_glad, cv2.BORDER_CONSTANT, value=0
-    )
-    cista_pad = cv2.morphologyEx(cista_pad, cv2.MORPH_CLOSE, jedro_glad)
-    cista_warp = cista_pad[k_glad:-k_glad, k_glad:-k_glad]
-
-    konture_c, _ = cv2.findContours(cista_warp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not konture_c:
-        return zacetna_maska
-
-    najvecja_c = max(konture_c, key=cv2.contourArea)
-    cista_warp = np.zeros_like(cista_warp)
-    cv2.drawContours(cista_warp, [najvecja_c], -1, 255, thickness=-1)
-
-    if cv2.countNonZero(cista_warp) < 0.65 * max(1, cv2.countNonZero(poravnan_maska)):
-        return zacetna_maska
-
-    try:
-        matrika_inv = np.linalg.inv(matrika)
-    except np.linalg.LinAlgError:
-        return zacetna_maska
-
-    cista_orig = cv2.warpPerspective(
-        cista_warp,
-        matrika_inv,
-        (w_orig, h_orig),
-        flags=cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_CONSTANT,
-        borderValue=0,
-    )
-    _, cista_orig = cv2.threshold(cista_orig, 127, 255, cv2.THRESH_BINARY)
-    if cv2.countNonZero(cista_orig) < 100:
-        return zacetna_maska
-    return cista_orig
+    # Na zunanjem robu slike ne sme priti do umetne erozije.
+    cista = cv2.bitwise_or(cista, cv2.bitwise_and(gladka, polna))
+    konture = _zunanje_konture(cista)
+    if not konture:
+        raise ValueError("Omejite papir z ročnim izrezom.")
+    rob = max(konture, key=cv2.contourArea)
+    cista.fill(0)
+    cv2.drawContours(cista, [rob], -1, 255, -1)
+    return cista
 
 
 def _pomanjsaj(slika, meja):
@@ -874,17 +827,6 @@ def _pomanjsaj(slika, meja):
     return cv2.resize(
         slika, (max(1, round(w * faktor)), max(1, round(h * faktor))), interpolation=cv2.INTER_AREA
     )
-
-
-def _maska_wsp(rgb):
-    """Rumeni papir in modri/vijolični odtisi. Sivine (papir skenerja, senca) odpadejo."""
-    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
-    b = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)[:, :, 2]
-    rumena = cv2.inRange(hsv, (9, 36, 45), (46, 255, 255))
-    rumena[b < 138] = 0
-    modra = cv2.inRange(hsv, (85, 32, 18), (158, 255, 255))
-    modra[b > 124] = 0
-    return cv2.bitwise_or(rumena, modra)
 
 
 def _zunanje_konture(m):
@@ -945,6 +887,7 @@ def _kandidati(maska, metoda, w, h):
                 metoda=metoda,
                 oglisca=_norm(pts, w, h),
                 kontura=np.rint(tocke).astype(np.int32),
+                obris=_norm(cv2.convexHull(tocke).reshape(-1, 2), w, h),
                 okvir=cv2.boundingRect(tocke),
                 velikost=_velikost(pts),
                 povrsina=povrsina,
@@ -956,96 +899,448 @@ def _kandidati(maska, metoda, w, h):
     return _razvrsti_po_vrsticah(najdbe)
 
 
-def poisci_listice(slika_rgb):
-    """Vrne le geometrijo vseh najdb. Za prepoznavo zadostuje pregledna kopija."""
-    h, w = slika_rgb.shape[:2]
-    mala = _pomanjsaj(slika_rgb, 2600)
-    najdbe = _kandidati(_maska_wsp(mala), "wsp", w, h)
-    if najdbe:
-        return najdbe, None
-    seja, napaka = _pridobi_rembg_sejo()
-    if seja is not None:
-        try:
-            from rembg import remove
+def _oceni_najdbo(n, rumena, modra, w, h, foto, cist_papir=False):
+    """Preveri barvno podporo znotraj in tik ob obrisu. Pravokotnost sama ni dovolj."""
+    mh, mw = rumena.shape
+    tocke = np.rint((n["kontura"] + 0.5) * [mw / w, mh / h] - 0.5).astype(np.int32)
+    x, y, dx, dy = cv2.boundingRect(tocke)
+    a, b = sorted(cv2.minAreaRect(tocke)[1])
+    if a < 4:
+        return 0.0
+    zasedba = n["povrsina"] / (mw * mh)
+    polnost = min(1.0, n["povrsina"] / max(1.0, a * b))
+    dotiki = int(x <= 1) + int(y <= 1) + int(x + dx >= mw - 1) + int(y + dy >= mh - 1)
+    rob = max(4, round(a * 0.07))
+    x0, y0 = max(0, x - rob), max(0, y - rob)
+    okno = np.s_[y0 : min(mh, y + dy + rob), x0 : min(mw, x + dx + rob)]
+    rr, mm = rumena[okno], modra[okno]
+    m = np.zeros(rr.shape, np.uint8)
+    cv2.fillConvexPoly(m, cv2.convexHull(tocke - np.int32([x0, y0])), 255)
+    velikost = max(1, cv2.countNonZero(m))
+    delez_r = cv2.countNonZero(cv2.bitwise_and(rr, m)) / velikost
+    delez_m = cv2.countNonZero(cv2.bitwise_and(mm, m)) / velikost
+    delez = delez_r + delez_m
+    # Izjema za že obrezan izvirnik, če papir res sega do robov.
+    zapolnjen = (
+        zasedba > 0.93
+        and delez > 0.68
+        and (delez_m > 0.015 or (delez_r > 0.95 and (cist_papir or je_standardni(b, a))))
+    )
+    if zapolnjen and foto and delez_m > 0.015:
+        # Na obarvani mizi lahko barvna maska doseže vse štiri vogale,
+        # modra pa se pojavlja le na majhnem predmetu v sredini.
+        obroba = max(2, min(mh, mw) // 10)
+        robne_lise = sum(
+            cv2.countNonZero(izsek)
+            for izsek in (modra[:obroba], modra[-obroba:], modra[:, :obroba], modra[:, -obroba:])
+        )
+        if robne_lise < 0.025 * cv2.countNonZero(modra) and not je_standardni(b, a):
+            zapolnjen = False
+    if (dotiki >= 3 or zasedba > 0.83) and not zapolnjen:
+        return 0.0
+    if not foto and not zapolnjen and zasedba > 0.28 and delez_m < 0.01 and polnost < 0.85:
+        return 0.0
+    if foto and not zapolnjen:
+        if zasedba < 0.0015 or polnost < 0.65 or b / a > 8.5:
+            return 0.0
+        if delez < 0.18 or (delez_r < 0.018 and delez_m < 0.34):
+            return 0.0
+        if delez_m < 0.01 and (delez_r < 0.60 or polnost < 0.83 or b / a < 1.24):
+            return 0.0
+        pas = cv2.subtract(cv2.dilate(m, np.ones((2 * rob + 1, 2 * rob + 1), np.uint8)), m)
+        zunanji = cv2.countNonZero(cv2.bitwise_and(cv2.bitwise_or(rr, mm), pas)) / max(
+            1, cv2.countNonZero(pas)
+        )
+        if delez - zunanji < 0.13 and delez_m < 0.18:
+            return 0.0
+    if not foto and delez < 0.18:
+        return 0.0
+    if not foto and delez_r < 0.012 and delez_m < 0.35:
+        return 0.0
+    return (
+        0.43 * min(1.0, delez / 0.75)
+        + 0.32 * polnost
+        + 0.15 * min(1.0, delez_m / 0.06)
+        + 0.10 * min(1.0, zasedba / 0.04)
+    )
 
-            alpha = np.asarray(remove(Image.fromarray(mala), session=seja, only_mask=True))
-            najdbe = _kandidati(cv2.compare(alpha, 128, cv2.CMP_GT), "rembg", w, h)
-            if najdbe:
-                return najdbe, None
-        except Exception as exc:
-            napaka = str(exc)
-    opozorilo = "Lističa ni bilo mogoče zanesljivo ločiti od podlage. Preverite ročni izrez."
+
+def _izlocanje_prekrivanj(najdbe):
+    izbrane = []
+    for n in sorted(najdbe, key=lambda a: a["ocena"], reverse=True):
+        ovoj = cv2.convexHull(n["kontura"])
+        velikost = cv2.contourArea(ovoj)
+        for druga in izbrane:
+            drugi = cv2.convexHull(druga["kontura"])
+            presek, _ = cv2.intersectConvexConvex(ovoj, drugi)
+            if presek > 0.55 * min(velikost, cv2.contourArea(drugi)):
+                break
+        else:
+            izbrane.append(n)
+    return _razvrsti_po_vrsticah(izbrane)
+
+
+def _maska_modela(mala):
+    seja, napaka = _pridobi_rembg_sejo()
+    if seja is None:
+        return None, napaka or "Model ni na voljo."
+    try:
+        from rembg import remove
+
+        predogled = _pomanjsaj(mala, 1024)
+        alpha = np.asarray(remove(Image.fromarray(predogled), session=seja, only_mask=True))
+        alpha = cv2.resize(alpha, (mala.shape[1], mala.shape[0]), interpolation=cv2.INTER_LINEAR)
+        return cv2.compare(alpha, 128, cv2.CMP_GT), None
+    except Exception as exc:
+        return None, str(exc)
+
+
+def _temni_listici(mala, w, h):
+    """Rezervna pot za podosvetljen moder listič, tudi ob toplem barvnem odklonu."""
+    r, g, b = cv2.split(mala)
+    modrikasto = (b >= 18) & (b >= r) & (cv2.subtract(b, g) >= np.maximum(7, b // 5))
+    if np.mean(modrikasto) < 0.001:
+        return []
+    kratka = min(mala.shape[:2])
+    k = max(3, round(kratka * 0.015) | 1)
+    sivine = cv2.blur(cv2.cvtColor(mala, cv2.COLOR_RGB2GRAY), (k, k))
+    gostota = cv2.blur(modrikasto.astype(np.float32), (3 * k, 3 * k))
+    # Podpora v okolici odstrani temne robove fotografije in nepovezane sence.
+    blizu = cv2.dilate((gostota > 0.12).astype(np.uint8), np.ones((7 * k, 7 * k), np.uint8))
+    najdbe = []
+    mh, mw = sivine.shape
+    jedro = np.ones((2 * k + 1, 2 * k + 1), np.uint8)
+    for prag in (60, 85, 112):
+        maska = cv2.morphologyEx(
+            ((sivine < prag) & (blizu != 0)).astype(np.uint8) * 255, cv2.MORPH_CLOSE, jedro
+        )
+        maska = cv2.morphologyEx(maska, cv2.MORPH_OPEN, jedro)
+        for n in _kandidati(maska, "temna", w, h):
+            if not 0.005 < n["povrsina"] / (mh * mw) < 0.82:
+                continue
+            kont = np.rint((n["kontura"] + 0.5) * [mw / w, mh / h] - 0.5).astype(np.int32)
+            a, b = sorted(cv2.minAreaRect(kont)[1])
+            polnost = n["povrsina"] / max(1, a * b)
+            if polnost < 0.77 or not 1.15 * a < b < 7 * a:
+                continue
+            notranja = np.zeros_like(sivine)
+            cv2.fillConvexPoly(notranja, cv2.convexHull(kont), 255)
+            pas = cv2.subtract(cv2.dilate(notranja, jedro), notranja)
+            kontrast = cv2.mean(sivine, mask=pas)[0] - cv2.mean(sivine, mask=notranja)[0]
+            podpora = cv2.mean(gostota, mask=notranja)[0] - cv2.mean(gostota, mask=pas)[0]
+            if kontrast >= 13 and podpora > 0.12:
+                n.update(
+                    foto=True,
+                    ocena=0.33
+                    + 0.18 * min(1, polnost)
+                    + 0.13 * min(1, podpora / 0.4)
+                    + 0.1 * min(1, kontrast / 40),
+                )
+                najdbe.append(n)
+    return najdbe
+
+
+def poisci_listice(slika_rgb, diagnostika=None):
+    """Odloči o izrezu na pregledni kopiji. Tudi pri najdbi preveri njeno zanesljivost."""
+    h, w = slika_rgb.shape[:2]
+    # Vzorčenje roba v nizki ločljivosti ne prebere celotnega velikega skena.
+    korak = max(1, max(h, w) // 520)
+    foto = not _je_sken(slika_rgb[::korak, ::korak])
+    mala = _pomanjsaj(slika_rgb, 1650 if foto else 2600)
+    rumena, modra = _barve(mala, foto)
+    osnovna = cv2.bitwise_or(rumena, modra)
+    # Že obrezan, izrazito rumen listič je lahko tudi krajši od 26 mm.
+    vzorec = mala[::8, ::8]
+    r, g, b = cv2.split(vzorec)
+    cist_papir = np.mean((cv2.subtract(g, b) >= 75) & (cv2.subtract(r, g) < 38) & (g >= 145)) > 0.90
+    predlogi = []
+
+    def preveri(maska, metoda):
+        for n in _kandidati(maska, metoda, w, h):
+            n["foto"] = foto
+            n["ocena"] = _oceni_najdbo(n, rumena, modra, w, h, foto, cist_papir)
+            if metoda == "modra" and n["ocena"] > 0:
+                # Pri redkih ali lokalno zgoščenih odtisih imajo prednost vidni
+                # robovi papirja pred manjšim obrisom samih modrih lis.
+                znotraj = False
+                ovoj = cv2.convexHull(n["kontura"])
+                for drugi in predlogi:
+                    if (
+                        drugi["metoda"] == "wsp"
+                        and drugi["ocena"] > 0.82
+                        and drugi["povrsina"] > 1.06 * n["povrsina"]
+                    ):
+                        presek, _ = cv2.intersectConvexConvex(ovoj, cv2.convexHull(drugi["kontura"]))
+                        if presek > 0.8 * cv2.contourArea(ovoj):
+                            znotraj = True
+                            break
+                if znotraj:
+                    continue
+                n["ocena"] += 0.025
+            if n["ocena"] > 0:
+                predlogi.append(n)
+
+    if not foto:
+        preveri(osnovna, "wsp")
+        if not predlogi:
+            foto = True
+            rumena, modra = _barve(mala, True)
+            osnovna = cv2.bitwise_or(rumena, modra)
+
+    # Za fotografijo ima prednost predmet, ki ga izolira U²-Net.
+    # Na skenih je iskanje več ločenih lističev še vedno neodvisno od mreže.
+    ze_izrezan = foto and cist_papir and cv2.countNonZero(osnovna) > 0.97 * osnovna.size
+    uporabi_model = foto and not ze_izrezan
+    napaka = None
+    if uporabi_model:
+        maska, napaka = _maska_modela(mala)
+        if maska is not None:
+            preveri(maska, "rembg")
+            if not predlogi:
+                preveri(cv2.bitwise_and(maska, osnovna), "rembg")
+    if foto and (not predlogi or max(n["ocena"] for n in predlogi) < 0.76):
+        # Rezervna pot tudi brez omrežja ali če je model zajel celo dlan.
+        preveri(osnovna, "wsp")
+        if cv2.countNonZero(modra) > 0.001 * modra.size:
+            preveri(_sledi_odtisov(modra), "modra")
+        if not predlogi or max(n["ocena"] for n in predlogi) < 0.78:
+            k = max(5, round(min(mala.shape[:2]) * 0.009) | 1)
+            preveri(cv2.morphologyEx(osnovna, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8)), "wsp")
+    if foto and not predlogi:
+        predlogi.extend(_temni_listici(mala, w, h))
+    if diagnostika is not None:
+        diagnostika.update(foto=foto, model=uporabi_model, napaka_modela=bool(napaka))
+    najdbe = _izlocanje_prekrivanj(predlogi)
+    if foto and najdbe:
+        # Majhnih barvnih predmetov na mizi ne sprejmemo kot dodatne lističe.
+        vodilna = max(najdbe, key=lambda n: n["ocena"] * math.sqrt(n["povrsina"]))
+        najdbe = [
+            n
+            for n in najdbe
+            if n is vodilna or (n["povrsina"] >= 0.14 * vodilna["povrsina"] and n["ocena"] > 0.79)
+        ]
+    if najdbe:
+        if napaka:
+            return najdbe, "U²-Net ni na voljo. Uporabljen je barvni izrez. Preverite robove lističa."
+        return najdbe, (
+            "Preverite obris. Zaznava papirja je negotova."
+            if foto and min(n["ocena"] for n in najdbe) < 0.76
+            else None
+        )
+    opozorilo = "Lističa ni bilo mogoče zanesljivo ločiti od podlage. Označite ga ročno."
     if napaka:
         opozorilo += " Dodatna zaznava U²-Net ni na voljo."
     return [], opozorilo
 
 
-def _lokalna_maska(rgb, kontura, metoda):
-    """Izbrano konturo na izvirni ločljivosti poveže z najdbo po preseku."""
-    h, w = rgb.shape[:2]
-    groba = np.zeros((h, w), np.uint8)
+def _podpora_papirja(rgb, groba, veljavno, kratka):
+    """Ocenimo barve posameznega lističa in njegove okolice iz istega posnetka."""
+    k = max(3, round(kratka * 0.16) | 1)
+    jedro = cv2.erode(groba, np.ones((k, k), np.uint8)) > 0
+    rob = max(3, round(kratka * 0.05) | 1)
+    zunaj = (cv2.dilate(groba, np.ones((rob, rob), np.uint8)) == 0) & veljavno
+    if np.count_nonzero(zunaj) < 0.01 * np.count_nonzero(jedro):
+        zunaj = (groba == 0) & veljavno
+    if not jedro.any() or not zunaj.any():
+        return None
+    # Barvna histograma LAB. Zgladimo le sosednje predale brez prenosa čez meje.
+    luma, a, b = cv2.split(cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB))
+    indeks = ((luma.astype(np.int32) // 16) * 32 + a // 8) * 32 + b // 8
+
+    def verjetnost(izbor):
+        hist = np.bincount(indeks[izbor], minlength=16 * 32 * 32).astype(np.float32).reshape(16, 32, 32)
+        hist /= hist.sum()
+        for os in range(3):
+            pogled = np.moveaxis(hist, os, 0)
+            sosed = pogled.copy()
+            pogled[1:] += 0.38 * sosed[:-1]
+            pogled[:-1] += 0.38 * sosed[1:]
+        return hist.ravel()
+
+    papir, ozadje = verjetnost(jedro), verjetnost(zunaj)
+    prag = 0.00055
+    podpora = ((papir - ozadje - prag) / (papir + ozadje + prag))[indeks]
+    # Koža, les in bilke imajo lahko podobno svetlost kot moker papir.
+    # Upoštevamo razmerje kanalov, razen če je takšna že notranjost.
+    r, g, modra = cv2.split(rgb)
+    topla = (cv2.subtract(r, g) > np.maximum(14, r // 6)) & (cv2.subtract(r, modra) > r // 8)
+    zelena = (cv2.subtract(g, r) > 16) & (g > modra)
+    if np.mean(topla[jedro]) < 0.015:
+        podpora[topla] = -0.95
+    if np.mean(zelena[jedro]) < 0.015:
+        podpora[zelena] = -0.95
+    rumena = (cv2.subtract(g, modra) > 40) & (g > 125)
+    if np.mean(rumena[jedro]) > 0.55:
+        mediana = np.median(g[jedro & rumena])
+        podpora[(g < 0.74 * mediana) & (modra < g)] = -0.85
+    # Moder ali počrnel odtis je lahko samo na robu in ga v učnem jedru ni.
+    # Zaščitimo ga, kadar ista barva ni značilna za okolico.
+    moder = (cv2.subtract(modra, g) >= 8) & (modra >= r)
+    temen = (cv2.max(cv2.max(r, g), modra) < 70) & (cv2.absdiff(r, g) < 7) & (cv2.absdiff(g, modra) < 7)
+    odtis = (moder | temen) & (ozadje[indeks] < 0.00055)
+    np.maximum(podpora, 0.65, out=podpora, where=odtis)
+    podpora += np.where(groba > 0, np.float32(0.06), np.float32(-0.06))
+    podpora[~veljavno] = -1.0
+    return podpora
+
+
+def _pot_roba(podpora, pas, kratka):
+    """Vzdolž ene stranice poiščemo zvezno mejo med podlago in papirjem."""
+    globina = pas + round(0.26 * kratka)
+    dolzina = podpora.shape[1]
+    sirina = max(3, round(0.041 * kratka) | 1)
+    pod = cv2.blur(podpora[:globina], (sirina, 1))
+    # Strošek reza pade, kadar je nad njim ozadje, pod njim pa papir.
+    cena = np.cumsum(pod, axis=0, dtype=np.float32)
+    cena += (np.abs(np.arange(globina) + 1 - pas) * 0.035).astype(np.float32)[:, None]
+    # Pri ogliščih manjkajočih vzorcev ne obravnavaj kot vdolbine.
+    zanesljivo = pod[-max(3, round(0.07 * kratka)) :].mean(axis=0) > 0.05
+    zanesljivo[:pas] = zanesljivo[-pas:] = False
+    if np.count_nonzero(zanesljivo) < 0.25 * (dolzina - 2 * pas):
+        return None
+    cena[:, ~zanesljivo] = 0
+    # Dinamično programiranje omeji naklon in kaznuje hitre zasuke roba.
+    cena = np.ascontiguousarray(cena.T)
+    smer = np.zeros(cena.shape, np.int8)
+    for x in range(1, dolzina):
+        prejsnja = cena[x - 1]
+        levo = prejsnja[:-1] + 3.0
+        desno = prejsnja[1:] + 3.0
+        najboljsa = prejsnja.copy()
+        smer[x, 1:][levo < najboljsa[1:]] = -1
+        np.minimum(najboljsa[1:], levo, out=najboljsa[1:])
+        smer[x, :-1][desno < najboljsa[:-1]] = 1
+        np.minimum(najboljsa[:-1], desno, out=najboljsa[:-1])
+        cena[x] += najboljsa
+    y = int(np.argmin(cena[-1]))
+    pot = np.empty(dolzina, np.float32)
+    for x in range(dolzina - 1, -1, -1):
+        pot[x] = y + 1
+        y += int(smer[x, y])
+    return np.rint(cv2.GaussianBlur(pot[None, :], (0, 1), max(0.9, kratka * 0.021))[0]).astype(np.int32)
+
+
+def _obris_fotografije(rgb, groba, kontura):
+    """Poravnava je samo za oceno roba. Meritev se opravi na izvirnih pikslih."""
+    pts = _okvir_papirja(kontura, True)
+    w, h = _velikost(pts)
+    if min(w, h) < 22:
+        return groba
+    merilo = min(1.0, 1550 / max(w, h))
+    w, h = round(w * merilo), round(h * merilo)
+    kratka = min(w, h)
+    pas = max(6, round(kratka * 0.16))
+    velikost = (w + 2 * pas, h + 2 * pas)
+    cilj = np.float32([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]]) + pas
+    mat = cv2.getPerspectiveTransform(pts, cilj)
+    poravnana = cv2.warpPerspective(rgb, mat, velikost)
+    ocena = cv2.warpPerspective(groba, mat, velikost, flags=cv2.INTER_NEAREST, borderValue=127)
+    veljavno = ocena != 127
+    ocena[~veljavno] = 0
+    podpora = _podpora_papirja(poravnana, ocena, veljavno, kratka)
+    if podpora is None:
+        return groba
+    nova = veljavno.copy()
+    for slika, izbor in (
+        (podpora, nova),
+        (podpora[::-1], nova[::-1]),
+        (podpora.T, nova.T),
+        (podpora.T[::-1], nova.T[::-1]),
+    ):
+        pot = _pot_roba(slika, pas, kratka)
+        if pot is None:
+            return groba
+        izbor &= np.arange(izbor.shape[0])[:, None] >= pot[None, :]
+    presek = np.count_nonzero(nova & (ocena > 0))
+    if presek == 0 or presek < 0.64 * np.count_nonzero(nova | (ocena > 0)):
+        return groba
+    meja = max(_zunanje_konture(nova.astype(np.uint8)), key=cv2.contourArea)
+    tocke = cv2.perspectiveTransform(meja.astype(np.float32), np.linalg.inv(mat))
+    maska = np.zeros_like(groba)
+    cv2.fillPoly(maska, [np.rint(tocke).astype(np.int32)], 255)
+    return maska
+
+
+def _lokalna_maska(rgb, kontura, najdba):
+    """Poišče obris samo v bližini izbrane najdbe. Sosednji lističi ostanejo ločeni."""
+    groba = np.zeros(rgb.shape[:2], np.uint8)
     cv2.fillPoly(groba, [kontura], 255)
-    if metoda != "wsp":
-        return groba, groba
-    barva = _maska_wsp(rgb)
+    if najdba["foto"]:
+        return _obris_fotografije(rgb, groba, kontura)
+    rumena, modra = _barve(rgb, False)
+    barva = cv2.bitwise_or(rumena, modra)
     odprta = cv2.morphologyEx(barva, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
     velikost = cv2.countNonZero(groba)
-    najboljse = 0.0
-    maska = groba
+    najboljse = 0.45
+    izbrana = kontura
     for kont in _zunanje_konture(odprta):
-        if not 0.4 * velikost <= cv2.contourArea(kont) <= 1.5 * velikost:
+        if not 0.48 * velikost <= cv2.contourArea(kont) <= 1.38 * velikost:
             continue
         kandidat = np.zeros_like(groba)
         cv2.drawContours(kandidat, [kont], -1, 255, -1)
         presek = cv2.countNonZero(cv2.bitwise_and(kandidat, groba))
         ujemanje = presek / max(1, velikost + cv2.countNonZero(kandidat) - presek)
-        if ujemanje > max(0.40, najboljse):
-            najboljse, maska = ujemanje, kandidat
-    return maska, maska
+        if ujemanje > najboljse:
+            najboljse, izbrana = ujemanje, kont
+    maska = _odstrani_senco_po_konturi(rgb, izbrana)
+    # Na poševni stranici ostane med ovojem in papirjem do dva piksla
+    # podlage. Zavrni samo tako podlago in zaščiti še skoraj črne modre lise.
+    pas = cv2.subtract(maska, cv2.erode(maska, np.ones((5, 5), np.uint8)))
+    r, g, b = cv2.split(rgb)
+    modrikasto = (b >= g) & (b >= r) & ((b > r) | (b > g))
+    podlaga = (cv2.max(cv2.max(r, g), b) - cv2.min(cv2.min(r, g), b)) < 22
+    maska[
+        (pas > 0) & (modra == 0) & (rumena == 0) & ~modrikasto & ~_zelo_temen_odtis(r, g, b) & podlaga
+    ] = 0
+    return maska
+
+
+def _okvir_papirja(glavna, foto):
+    pts = uredi_oglisca(cv2.boxPoints(cv2.minAreaRect(glavna)))
+    if foto:
+        # Perspektivna poravnava fotografije. Poševni rez na skenu ostane v alfi.
+        ovoj = cv2.convexHull(glavna)
+        pribl = cv2.approxPolyDP(ovoj, 0.021 * cv2.arcLength(ovoj, True), True)
+        if len(pribl) == 4 and cv2.contourArea(pribl) > 0.90 * cv2.contourArea(ovoj):
+            oglisca = uredi_oglisca(pribl)
+            stranice = np.linalg.norm(np.roll(oglisca, -1, axis=0) - oglisca, axis=1)
+            if np.all(stranice > 0.68 * np.roll(stranice, 2)):
+                # Poenostavljen štirikotnik je včrtan. Vsako stranico pomaknemo
+                # do zunanje podporne točke, da poravnava ne odreže robnih lis.
+                robovi = np.roll(oglisca, -1, axis=0) - oglisca
+                normale = np.column_stack((robovi[:, 1], -robovi[:, 0])) / stranice[:, None]
+                meje = np.max(ovoj.reshape(-1, 2) @ normale.T, axis=0)
+                par = np.array([[3, 0], [0, 1], [1, 2], [2, 3]])
+                sistem = normale[par]
+                if np.all(np.abs(np.linalg.det(sistem)) > 0.45):
+                    zunanja = np.linalg.solve(sistem, meje[par, None]).reshape(4, 2).astype(np.float32)
+                    if cv2.contourArea(zunanja) < 1.10 * cv2.contourArea(ovoj):
+                        pts = zunanja
+    return pts
 
 
 def izrezi_najdbo(slika_rgb, najdba):
-    """Le za izbrani listič obdelamo lokalno okolico, senco in rob. Brez povečave."""
+    """Natančno omeji en listič. Pri velikih virih se pred analizo bere le njegova okolica."""
     h, w = slika_rgb.shape[:2]
     x, y, dx, dy = najdba["okvir"]
-    rob = max(12, round(0.10 * min(dx, dy)))
+    rob = max(12, round((0.16 if najdba["foto"] else 0.08) * min(dx, dy)))
     x0, y0 = max(x - rob, 0), max(y - rob, 0)
     rgb = slika_rgb[y0 : min(y + dy + rob, h), x0 : min(x + dx + rob, w)]
     rh, rw = rgb.shape[:2]
-    # Omejitev velja samo za iskanje sence. Barve za analizo vedno vzamemo iz izvirnika.
-    meja = min(3200, max(rh, rw) * math.sqrt(3_600_000 / (rh * rw)))
+    meja = min(3900, max(rh, rw) * math.sqrt(5_800_000 / (rh * rw)))
     loc = _pomanjsaj(rgb, meja)
     lh, lw = loc.shape[:2]
     kontura = np.rint((najdba["kontura"] - [x0, y0]) * [lw / rw, lh / rh]).astype(np.int32)
-    alpha, zacetna = _lokalna_maska(loc, kontura, najdba["metoda"])
-    konture = _zunanje_konture(zacetna)
-    if not konture:
-        raise ValueError("Prazna kontura. Preverite oglišča ročnega izreza.")
-    pts = uredi_oglisca(cv2.boxPoints(cv2.minAreaRect(max(konture, key=cv2.contourArea))))
-    cista = _odstrani_senco_po_konturi(loc, alpha, zacetna, pts, *_velikost(pts))
-    if najdba["metoda"] == "wsp":
-        # Po glajenju oboda ne vračamo delov zunaj dejanske barvne konture.
-        cv2.bitwise_and(cista, zacetna, dst=cista)
+    veljavna = _lokalna_maska(loc, kontura, najdba)
     if (lw, lh) != (rw, rh):
-        cista = cv2.resize(cista, (rw, rh), interpolation=cv2.INTER_NEAREST)
-    ciste_konture = _zunanje_konture(cista)
-    if not ciste_konture:
-        raise ValueError("Kontura ni razpoznavna. Izberite ročni izrez.")
-    glavna = max(ciste_konture, key=cv2.contourArea)
-    pts = uredi_oglisca(cv2.boxPoints(cv2.minAreaRect(glavna)))
-    d, k = _velikost(pts)
-    if min(d, k) < 3:
-        raise ValueError("Izrez je premajhen.")
-    # Merilo določa papir PRED varnostnim odrezom. Rob izločimo le iz veljavne maske.
-    krajsa = min(d, k)
-    odmik = min(max(1.5, krajsa * 0.008), krajsa * 0.02)
-    dist = cv2.distanceTransform(cista, cv2.DIST_L2, 5)
-    veljavna = cv2.compare(dist, odmik, cv2.CMP_GT)
-    del dist
-    if not cv2.countNonZero(veljavna):
-        veljavna = cista
+        veljavna = cv2.resize(veljavna, (rw, rh), interpolation=cv2.INTER_NEAREST)
+    glavna = max(_zunanje_konture(veljavna), key=cv2.contourArea)
+    pts = _okvir_papirja(glavna, najdba["foto"])
     rgba = _poravnaj(rgb, pts, veljavna)
     oglisca = _norm(pts + np.float32([x0, y0]), w, h)
+    # Shranimo le točke obrisa, ne celotne maske na vsak listič.
+    obris = cv2.approxPolyDP(glavna, 0.65, True).reshape(-1, 2)
+    najdba["obris"] = _norm(obris + np.float32([x0, y0]), w, h)
     pregled = narisi_predogled_izreza(rgb, _norm(pts, rw, rh), veljavna)
     return rgba, oglisca, pregled
 
@@ -1056,13 +1351,21 @@ def _poravnaj(rgb, pts, maska=None):
         raise ValueError("Preverite položaj vseh štirih oglišč.")
     cilj = np.float32([[0, 0], [w - 1, 0], [w - 1, h - 1], [0, h - 1]])
     matrika = cv2.getPerspectiveTransform(pts, cilj)
-    slika = cv2.warpPerspective(
-        rgb, matrika, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
-    )
-    rgba = cv2.cvtColor(slika, cv2.COLOR_RGB2RGBA)
-    if maska is not None:
-        alpha = cv2.warpPerspective(maska, matrika, (w, h), flags=cv2.INTER_LINEAR)
-        rgba[:, :, 3] = cv2.compare(alpha, 127, cv2.CMP_GT)
+    if maska is None:
+        slika = cv2.warpPerspective(
+            rgb, matrika, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+        )
+        rgba = cv2.cvtColor(slika, cv2.COLOR_RGB2RGBA)
+    else:
+        # Pred interpolacijo izključimo podlago. S tem ohranimo modri odtis
+        # do roba in preprečimo mešanje sive sence z veljavnim papirjem.
+        vir = cv2.cvtColor(rgb, cv2.COLOR_RGB2RGBA)
+        vir[:, :, 3] = maska
+        vir[maska == 0] = 0
+        rgba = cv2.warpPerspective(vir, matrika, (w, h), flags=cv2.INTER_LINEAR)
+        del vir
+        cv2.cvtColor(rgba, cv2.COLOR_mRGBA2RGBA, dst=rgba)
+        rgba[:, :, 3] = cv2.compare(rgba[:, :, 3], 127, cv2.CMP_GT)
     if h > w:
         rgba = cv2.rotate(rgba, cv2.ROTATE_90_CLOCKWISE)
     return rgba
@@ -1077,14 +1380,14 @@ def izrezi_listic_rocno(slika_rgb, norm_oglisca):
 
 
 def narisi_pregled(slika_rgb, oznake, izbrana):
-    """Na pregledni kopiji označi vsa štiri oglišča in trajno številko vsakega lističa."""
+    """Označi obrise in trajne številke. Oglišča so uporabljena le pri ročnem izrezu."""
     slika = _pomanjsaj(slika_rgb, 1560).copy()
     h, w = slika.shape[:2]
     for stevilka, oglisca in oznake:
         pts = np.rint(np.array(oglisca) * [w - 1, h - 1]).astype(np.int32)
         barva = (0, 118, 94) if stevilka != izbrana else (201, 49, 18)
         cv2.polylines(slika, [pts], True, barva, max(2, round(max(w, h) / 460)), cv2.LINE_AA)
-        x, y = np.rint(pts.mean(axis=0)).astype(int)
+        x, y = np.rint(cv2.minAreaRect(pts)[0]).astype(int)
         font = cv2.FONT_HERSHEY_SIMPLEX
         faktor = min(1.55, max(0.46, max(w, h) / 1150))
         napis = str(stevilka)
@@ -1295,6 +1598,126 @@ def prag_50_um(px_na_mm_x, px_na_mm_y):
     return math.pi * (MIN_PREMER_STANDARD_UM / 2000.0) ** 2 * px_na_mm_x * px_na_mm_y
 
 
+def _izloci_senco_rumenega_roba(signal, rgb, b_lab, maska_listica):
+    """Preskoči širok zasenčen pas rumene barve, ne da bi zmanjšali merilno površino."""
+    h, w = signal.shape
+    k = min(h, w)
+    globina = max(3, round(0.16 * k))
+    rob = cv2.erode(
+        maska_listica,
+        np.ones((2 * globina + 1, 2 * globina + 1), np.uint8),
+        borderType=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+    # Pri senci pade svetlost, barva papirja ostane rumena. Pikslov z
+    # modrim, vijoličnim ali skoraj nevtralnim odtenkom ne spreminjamo.
+    rg = cv2.min(rgb[:, :, 0], rgb[:, :, 1])
+    rumena = (b_lab >= 141) & (cv2.subtract(rg, rgb[:, :, 2]) > np.maximum(20, rg * 0.27))
+    sledi = ((rob == 0) & rumena & (signal >= 3.0)).astype(np.uint8)
+    if cv2.countNonZero(sledi) < 0.001 * k * k:
+        return
+    stik = max(2, round(k * 0.012))
+    notranjost = cv2.erode(
+        maska_listica,
+        np.ones((2 * stik + 1, 2 * stik + 1), np.uint8),
+        borderType=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+    # Barvna sprememba mora biti široka in povezana z robom.
+    n, oznake, mere, _ = cv2.connectedComponentsWithStats(sledi)
+    izloceni = np.zeros(n, bool)
+    for i in np.flatnonzero(mere[:, cv2.CC_STAT_AREA] >= max(32, 0.001 * k * k)):
+        if not i:
+            continue
+        x, y, dx, dy, _ = mere[i]
+        if max(dx, dy) < 0.18 * k:
+            continue
+        okno = np.s_[y : y + dy, x : x + dx]
+        if np.any((oznake[okno] == i) & (notranjost[okno] == 0)):
+            izloceni[i] = True
+    signal[izloceni[oznake]] = 0.0
+
+
+def _obnovi_blede_odtise(maska, rgb, b_lab, padec_barva, med_b, veljavni, faktor):
+    """Obnovi večje enotne svetle lise po barvi, če se je svetlostni signal razdrobil.
+
+    Pogoji veljajo po posameznih povezanih območjih. Med seboj ločenih
+    barvnih območij ne povezujemo in ne širimo čez rumene vmesne piksle.
+    """
+    if med_b < 148:
+        return
+    r, g, b = cv2.split(rgb)
+    svetla = (
+        (b_lab <= min(155.0, med_b - 21.0))
+        & (padec_barva > 23.0)
+        & (b >= 110)
+        & (r >= 104)
+        & (g >= 91)
+        & veljavni
+    )
+    # Ploščina jedra nakazuje prostorsko razsežen odtis. Posamične pikice,
+    # tudi 50 µm, ostanejo v prvotnem postopku zaznave.
+    k = max(5, round(5 * faktor) | 1)
+    if np.count_nonzero(svetla) < k * k:
+        return
+    podpora = svetla.astype(np.uint8) * 255
+    jedro = cv2.blur(podpora, (k, k), borderType=cv2.BORDER_REPLICATE) >= 222
+    if not jedro.any():
+        return
+    n, ozn, stat, _ = cv2.connectedComponentsWithStats(podpora, connectivity=8)
+    st_jeder = np.bincount(ozn[jedro], minlength=n)
+    for i in np.flatnonzero(st_jeder >= k * k // 2):
+        if not i:
+            continue
+        x, y, w, h, vel = stat[i]
+        if min(w, h) < k or vel < k * k or vel < 0.20 * w * h:
+            continue
+        okno = np.s_[y : y + h, x : x + w]
+        delcek = ozn[okno] == i
+        zaznane = maska[okno]
+        manjkajoce = delcek & (zaznane == 0)
+        if np.count_nonzero(manjkajoce) < max(3, vel * 0.035):
+            continue
+        # Zavrnemo redke svetle obroče ob zlitih temnih lisah in osamljene
+        # poškodbe papirja. Zapolni se samo obstoječi enotni barvni odtis.
+        if st_jeder[i] < vel * 0.26 or np.mean(r[okno][delcek]) < 132:
+            continue
+        zaznane[delcek] = 255
+
+
+def _izloci_robne_crte(maska, rgb, papir, faktor):
+    """Odstrani dolge nevtralne ali rjavkaste črte tik ob robu.
+
+    Obravnavaj samo del tanke lise v zunanjem pasu. Barvni odtis ob
+    črti je neodvisen od nje, prav tako temno okroglo jedro odtisa.
+    """
+    k = max(5, round(8 * faktor))
+    pas = (
+        cv2.erode(
+            papir,
+            np.ones((2 * k + 1, 2 * k + 1), np.uint8),
+            borderType=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+        == 0
+    )
+    r, g, b = cv2.split(rgb)
+    brez_modre = (cv2.subtract(b, g) < 4) & (cv2.subtract(b, r) < 5)
+    ostanek = ((maska > 0) & brez_modre).astype(np.uint8)
+    if not np.any(pas & (ostanek > 0)):
+        return
+    # Črta se lahko na poševnem robu prekine za en piksel.
+    povezano = cv2.morphologyEx(ostanek, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    _, ozn, stat, _ = cv2.connectedComponentsWithStats(povezano, connectivity=8)
+    dolzina = np.maximum(stat[:, 2], stat[:, 3])
+    crte = (dolzina >= max(8 * k, 0.14 * min(papir.shape))) & (stat[:, 4] <= dolzina * (4 * k + 6))
+    # Preveri celotno komponento. Če sega v notranjost, je to lahko
+    # velik, skoraj črn odtis, ki se dotika roba, in ga ne smemo porezati.
+    crte[ozn[(ostanek > 0) & ~pas]] = False
+    crte[0] = False
+    maska[crte[ozn] & (ostanek > 0)] = 0
+
+
 def analiziraj_kapljice(izoliran_rgba, umeritev, obcutljivost=None):
     """Ohrani večstopenjsko zaznavo. Merilo izračuna po dejanskem vzorčenju obeh osi."""
     slika_rgb = izoliran_rgba[:, :, :3]
@@ -1333,26 +1756,37 @@ def analiziraj_kapljice(izoliran_rgba, umeritev, obcutljivost=None):
         (float(np.percentile(b_veljavni, 95)) - float(np.percentile(b_veljavni, 1))) > 8.0
     )
 
-    if ima_barvni_kontrast:
-        p90_b = float(np.percentile(b_veljavni, 90))
-        maska_cisto = ref_maska & (b_lab >= (p90_b - 18.0))
+    # Pri skoraj povsem modrem papirju bi percentil modre piksle
+    # zamenjal za čisto ozadje. Pri običajnih lističih ohranimo prvotni postopek.
+    redka_rumena = np.mean(b_veljavni < 126) > 0.87 and np.mean(b_veljavni >= 138) < 0.10
+    if redka_rumena:
+        maska_cisto = ref_maska & (b_lab >= 138) & (oster_kanal >= 78)
     else:
-        p80_o = float(np.percentile(oster_veljavni, 75))
-        maska_cisto = ref_maska & (oster_kanal >= p80_o)
-
-    if np.sum(maska_cisto) < 0.05 * float(np.sum(ref_maska)):
-        p75_b = float(np.percentile(barvni_kanal[ref_maska], 75))
-        maska_cisto = ref_maska & (barvni_kanal >= p75_b)
-
+        if ima_barvni_kontrast:
+            p90_b = float(np.percentile(b_veljavni, 90))
+            maska_cisto = ref_maska & (b_lab >= (p90_b - 18.0))
+        else:
+            p80_o = float(np.percentile(oster_veljavni, 75))
+            maska_cisto = ref_maska & (oster_kanal >= p80_o)
+        if np.sum(maska_cisto) < 0.05 * float(np.sum(ref_maska)):
+            p75_b = float(np.percentile(barvni_kanal[ref_maska], 75))
+            maska_cisto = ref_maska & (barvni_kanal >= p75_b)
     med_b_cisto = float(np.median(b_lab[maska_cisto])) if np.any(maska_cisto) else 165.0
-
     del b_veljavni, oster_veljavni
-    ozadje_oster = _oceni_lokalno_ozadje(
-        oster_kanal, maska_cisto, ref_maska, faktor_loc if umerjeno else None
-    )
-    ozadje_barva = _oceni_lokalno_ozadje(
-        barvni_kanal, maska_cisto, ref_maska, faktor_loc if umerjeno else None
-    )
+    if redka_rumena:
+        # Pri razpršenih rumenih ostankih je globalna robustna ocena stabilnejša.
+        # Brez rumene reference lahko ocenimo le obseg modrega območja.
+        dovolj = np.count_nonzero(maska_cisto) >= max(20, skupni_piksli * 0.0001)
+        ozadje_oster = np.float32(np.median(oster_kanal[maska_cisto]) if dovolj else 210.0)
+        ozadje_barva = np.float32(np.median(barvni_kanal[maska_cisto]) if dovolj else 164.0)
+        ima_barvni_kontrast = True
+    else:
+        ozadje_oster = _oceni_lokalno_ozadje(
+            oster_kanal, maska_cisto, ref_maska, faktor_loc if umerjeno else None
+        )
+        ozadje_barva = _oceni_lokalno_ozadje(
+            barvni_kanal, maska_cisto, ref_maska, faktor_loc if umerjeno else None
+        )
 
     padec_oster = np.clip(ozadje_oster - oster_kanal, 0.0, 255.0)
     padec_barva = np.clip(ozadje_barva - barvni_kanal, 0.0, 255.0)
@@ -1366,6 +1800,8 @@ def analiziraj_kapljice(izoliran_rgba, umeritev, obcutljivost=None):
     signal[~veljavni_indeksi] = 0.0
 
     # Gladko podaljšanje signala čez rob konture prepreči umetne robne artefakte pri filtrih
+    if ima_barvni_kontrast and not redka_rumena:
+        _izloci_senco_rumenega_roba(signal, slika_rgb, b_lab, maska_listica)
     signal_pad = _razsiri_rob_signala(signal, veljavni_indeksi, sigma_razsiritev=4.0 * faktor_loc)
 
     # 4. Robustna ocena šuma ozadja (MAD za svetlostni in barvni kanal na čistih rumenih pikslih)
@@ -1380,7 +1816,8 @@ def analiziraj_kapljice(izoliran_rgba, umeritev, obcutljivost=None):
         sigma_sum = 2.0
         sigma_barva = 2.0
 
-    skala = float(np.clip(np.median(ozadje_oster[ref_maska]) / 200.0, 0.45, 1.25))
+    referenca = ozadje_oster if redka_rumena else np.median(ozadje_oster[ref_maska])
+    skala = float(np.clip(referenca / 200.0, 0.45, 1.25))
 
     del ozadje_oster, visokofrekvencni_sum, visokofrekvencni_sum_barva
 
@@ -1471,6 +1908,12 @@ def analiziraj_kapljice(izoliran_rgba, umeritev, obcutljivost=None):
     surova_maska = cv2.bitwise_or(maska_jedra, maska_drobna)
     surova_maska = cv2.bitwise_or(surova_maska, maska_podolgovata)
     surova_maska = cv2.bitwise_and(surova_maska, maska_listica)
+    # Ozek ostanek toplega odseva mize ali rumen rob v senci lahko po
+    # poravnavi ustvari vrsto lažnih pik. Na tem pasu izločimo le močno
+    # rumene piksle. Veljavna površina in modri robni odtisi ostanejo celi.
+    jedro_roba = np.ones((5, 5), np.uint8)
+    pas_roba = cv2.erode(maska_listica, jedro_roba, borderType=cv2.BORDER_CONSTANT, borderValue=0) == 0
+    surova_maska[pas_roba & (b_lab >= 146) & (slika_rgb[:, :, 1] > slika_rgb[:, :, 2])] = 0
 
     del smerni_odziv, dog_srednji, gladko_rob, ni_halo_drobni
 
@@ -1508,6 +1951,12 @@ def analiziraj_kapljice(izoliran_rgba, umeritev, obcutljivost=None):
                 )
                 if je_temna_luknja:
                     cv2.drawContours(surova_maska, konture, idx, 255, thickness=-1)
+
+    if ima_barvni_kontrast and not redka_rumena:
+        _obnovi_blede_odtise(
+            surova_maska, slika_rgb, b_lab, padec_barva, med_b_cisto, veljavni_indeksi, faktor_loc
+        )
+    _izloci_robne_crte(surova_maska, slika_rgb, maska_listica, faktor_loc)
 
     # Prag velja tudi za podolgovate odtise. Brez predhodnega zaokroževanja površine.
     min_povrsina_px = max(1.0, prag_50_um(px_na_mm_x, px_na_mm_y)) if umerjeno else 1.0
@@ -1614,6 +2063,8 @@ def obdelaj_listic(izvirnik, nacin, sirina_daljsa=False, obcutljivost=75):
     """Skupna pot za posamično in paketno obdelavo."""
     umeritev = umeri_listic(izvirnik, nacin, sirina_daljsa)
     slika = _prilagodi_locljivost_listica(izvirnik, umeritev)
+    if umeritev:
+        umeritev = umeritev.glede_na_masko(slika)
     maska, stevilo, gostota, pokritost = analiziraj_kapljice(slika, umeritev, obcutljivost)
     return slika, maska, umeritev, stevilo, gostota, pokritost
 
@@ -1638,6 +2089,54 @@ def obarvaj_kapljice_rdece(izoliran_rgba, maska, prosojnost_proc):
     )
     rezultat[idx] = np.clip(obarvani, 0.0, 255.0).astype(np.uint8)
     return rezultat
+
+
+def prikaz_umerjanja(rgba, u):
+    """Merilne črte so zunaj slike na zaslonu. Preneseni PNG nima oznak merila."""
+    if u is None:
+        return rgba
+    # Delovni izrez je vedno poravnan z daljšo stranico vodoravno.
+    slika = rgba
+    h, w = slika.shape[:2]
+    daljsa = u.nacin in ("standard", "dolzina") or u.sirina_daljsa
+    krajsa = u.nacin == "standard" or (u.nacin == "sirina" and not u.sirina_daljsa)
+    rob = max(36, round(w * 0.059))
+    levo = 10
+    vrh = rob if daljsa else 9
+    # Tudi med merskimi črtami in papirjem ohranimo prosojnost in izvirno
+    # ločljivost delovne slike. Bela obroba skena je tako vidna v celoti.
+    podlaga = np.zeros((vrh + h + 9, levo + w + (rob if krajsa else 10), 4), np.uint8)
+    podlaga[vrh : vrh + h, levo : levo + w] = slika
+
+    def mera(pas, napis):
+        visina, dolzina = pas.shape[:2]
+        modra = (19, 146, 216, 255)
+        d = max(1, round(visina / 28))
+        y = visina - max(8, d + 3)
+        cv2.line(pas, (0, y), (dolzina - 1, y), modra, d, cv2.LINE_AA)
+        for x in (d, dolzina - d - 1):
+            cv2.line(pas, (x, y - 6), (x, y + 6), modra, d, cv2.LINE_AA)
+        velikost = min(visina / 60, dolzina / 146)
+        (tw, _), _ = cv2.getTextSize(napis, cv2.FONT_HERSHEY_SIMPLEX, velikost, d)
+        cv2.putText(
+            pas,
+            napis,
+            ((dolzina - tw) // 2, visina - max(17, visina // 4)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            velikost,
+            modra,
+            d,
+            cv2.LINE_AA,
+        )
+
+    if daljsa:
+        mera(podlaga[:vrh, levo : levo + w], "26 mm" if u.sirina_daljsa else "76 mm")
+    if krajsa:
+        pas = podlaga[vrh : vrh + h, levo + w :]
+        vodoravno = cv2.rotate(pas, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        mera(vodoravno, "26 mm")
+        pas[:] = cv2.rotate(vodoravno, cv2.ROTATE_90_CLOCKWISE)
+    return podlaga
 
 
 @st.cache_data(max_entries=2, show_spinner=False)
