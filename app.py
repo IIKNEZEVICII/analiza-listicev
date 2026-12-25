@@ -13,6 +13,8 @@ from openpyxl.utils import get_column_letter
 from slike import (
     MIN_PX_MM,
     NACINI,
+    _imenik_komponente,
+    _pomanjsaj,
     izrezi_listic_rocno,
     izrezi_najdbo,
     je_standardni,
@@ -21,6 +23,7 @@ from slike import (
     obarvaj_kapljice_rdece,
     obdelaj_listic,
     poisci_listice,
+    prikaz_umerjanja,
     prikazi_rocni_izrez,
     pripravi_png_slike,
 )
@@ -45,7 +48,7 @@ _POLNA_SIRINA_KWARGS = (
 )
 
 # Nativna kamera pošilja izvirno datoteko. Canvas in JPEG kodiranje nista potrebna.
-VELIKOST_DELA = 384 * 1024
+VELIKOST_DELA = 1536 * 1024
 MEJA_KAMERE = 200 * 1024 * 1024
 HTML_KODA_KAMERE = """<!DOCTYPE html>
 <html lang="sl">
@@ -69,7 +72,7 @@ button[hidden] {display:none}
 const input = document.getElementById("cam");
 const status = document.getElementById("status");
 const retry = document.getElementById("retry");
-let active = null, timer = null, chunkSize = 393216, limit = 209715200;
+let active = null, timer = null, chunkSize = 1572864, limit = 209715200;
 function message(type, data) {
   window.parent.postMessage({isStreamlitMessage:true, type:"streamlit:"+type, ...data},"*");
 }
@@ -124,7 +127,8 @@ window.addEventListener("message", e => {
     clearTimeout(timer); show(ack.error,true); return;
   }
   if (ack.offset === active.file.size) {
-    clearTimeout(timer); active = null; show("Izvirnik je prenesen.");
+    clearTimeout(timer);
+    active = null; show("Izvirnik je prenesen.");
   } else if (ack.offset > active.offset || (ack.restart && active.offset > 0)) {
     active.offset = ack.offset;
     read(active);
@@ -181,27 +185,17 @@ def _sprejmi_del(delcek):
 @st.fragment
 def _kamera():
     # Med prenosom se osvežuje samo komponenta, brez ponovne analize slik.
-    odgovor, koncano = _sprejmi_del(st.session_state.get("wsp_kamera"))
-    _pridobi_komponento_kamere()(
-        ack=odgovor, chunk_size=VELIKOST_DELA, limit=MEJA_KAMERE, key="wsp_kamera"
-    )
+    kljuc = f"wsp_kamera_{st.session_state.uvoz}"
+    odgovor, koncano = _sprejmi_del(st.session_state.get(kljuc))
+    _pridobi_komponento_kamere()(ack=odgovor, chunk_size=VELIKOST_DELA, limit=MEJA_KAMERE, key=kljuc)
     if koncano:
         st.rerun()
 
 
-@st.cache_resource
+@st.cache_resource(show_spinner=False)
 def _pridobi_komponento_kamere():
-    kamera_mapa = os.path.join(os.path.dirname(os.path.abspath(__file__)), "_kamera_komponenta")
-    os.makedirs(kamera_mapa, exist_ok=True)
-    index_pot = os.path.join(kamera_mapa, "index.html")
-    obstojece = ""
-    if os.path.exists(index_pot):
-        with open(index_pot, "r", encoding="utf-8") as f:
-            obstojece = f.read()
-    if obstojece != HTML_KODA_KAMERE:
-        with open(index_pot, "w", encoding="utf-8") as f:
-            f.write(HTML_KODA_KAMERE)
-    return components.declare_component("nativna_kamera", path=kamera_mapa)
+    mapa = _imenik_komponente("kamera", HTML_KODA_KAMERE)
+    return components.declare_component("nativna_kamera", path=mapa.name)
 
 
 @st.cache_data(max_entries=2, show_spinner=False)
@@ -234,7 +228,7 @@ def _ustvari_excel_bajte(tabela_df):
                     celica.data_type = "s"  # Imena in viri so besedilo, tudi ob začetnem enačaju.
                 if vrednost is not None:
                     max_dolzina = max(max_dolzina, len(str(vrednost)))
-                    if stolpec == "Število odtisov" and isinstance(vrednost, (int, float)):
+                    if stolpec in ("Št.", "Število odtisov") and isinstance(vrednost, (int, float)):
                         celica.number_format = "0"
                     elif stolpec in DECIMALNI and isinstance(vrednost, (int, float)):
                         celica.number_format = "0.00"
@@ -252,6 +246,8 @@ DECIMALNI = {
     "Daljša (mm)",
     "Krajša (mm)",
     "Površina (cm²)",
+    "Površina okvira (cm²)",
+    "Veljavni delež (%)",
     "Izvirna ločljivost (px/mm)",
     "Daljša (px/mm)",
     "Krajša (px/mm)",
@@ -273,6 +269,9 @@ def _zacetno_stanje():
     stanje = st.session_state
     for kljuc, vrednost in {
         "kamera_slike": {},
+        "uvoz": 0,
+        "mala_slika": None,
+        "osnova": pd.DataFrame(),
         "stevec_kamere": 0,
         "zadnja_kamera": None,
         "prenos": None,
@@ -297,6 +296,7 @@ def _rgb(uid, viri):
     stanje = st.session_state
     if stanje.trenutni_vir != uid:
         stanje.rgb, stanje.trenutni_vir, stanje.zadnji_izrez = None, None, None
+        stanje.mala_slika = None
         vir = viri[uid][1]
         bajti = vir if isinstance(vir, bytes) else vir.getvalue()
         stanje.rgb = nalozi_sliko_rgb(uid, bajti)
@@ -326,11 +326,37 @@ def _dodaj(uid, najdba=None, celota=False):
             daljsa=False,
             obc=75,
             reset=0,
+            reset_umerjanja=0,
+            rocna_potrditev=False,
             vkljucen=True,
             velikost=najdba["velikost"] if najdba else None,
         )
     )
     return st_l
+
+
+def _pocisti_vse_slike():
+    """Ponastavi oba vira in sprosti slike. Shranjene vrstice obdržijo enolične številke."""
+    stanje = st.session_state
+    stanje.uvoz += 1
+    stanje.kamera_slike.clear()
+    stanje.viri.clear()
+    for polje in (
+        "prenos",
+        "zadnja_kamera",
+        "izbran",
+        "trenutni_vir",
+        "rgb",
+        "mala_slika",
+        "zadnji_izrez",
+        "podatki_analize",
+    ):
+        stanje[polje] = None
+    stanje.novo_ime += 1
+    if stanje.tabela.empty:
+        stanje.zaporedna = 0
+        stanje.stevec_kamere = 0
+        stanje.shranjeno.clear()
 
 
 def _odkrij(viri):
@@ -341,18 +367,22 @@ def _odkrij(viri):
             if uid == stanje.trenutni_vir:
                 stanje.rgb, stanje.trenutni_vir, stanje.zadnji_izrez = None, None, None
             stanje.podatki_analize = None
+            stanje.mala_slika = None
     for uid, (ime, _) in viri.items():
         if uid in stanje.viri:
             continue
         vir = dict(ime=ime, listici=[], opozorilo=None)
         try:
             with st.spinner(f"Iščem lističe · {ime}"):
-                najdbe, vir["opozorilo"] = poisci_listice(_rgb(uid, viri))
+                rgb = _rgb(uid, viri)
+                najdbe, vir["opozorilo"] = poisci_listice(rgb)
+                del rgb
             stanje.viri[uid] = vir
             for najdba in najdbe:
                 _dodaj(uid, najdba)
             if not najdbe:
-                _dodaj(uid, celota=True)
+                _dodaj(uid)
+                vir["listici"][0]["rocna_potrditev"] = True
             if uid.startswith("k_"):
                 stanje.izbran = vir["listici"][0]["st"]
         except Exception as exc:
@@ -367,7 +397,7 @@ def _podpis_izreza(listic):
     return (
         listic["vir"],
         listic["st"],
-        ("avto" if listic["avto"] else tuple(map(tuple, listic["oglisca"]))),
+        ("avto" if _isti_obris(listic) else tuple(map(tuple, listic["oglisca"]))),
     )
 
 
@@ -389,13 +419,22 @@ def _podpis(listic):
     )
 
 
+def _isti_obris(listic):
+    return listic["avto"] or (
+        listic["najdba"] is not None
+        and np.allclose(listic["oglisca"], listic["zacetek"], atol=2e-8, rtol=0)
+    )
+
+
 def _izrez(listic, viri):
     stanje = st.session_state
     kljuc = _podpis_izreza(listic)
     if stanje.zadnji_izrez is None or stanje.zadnji_izrez[0] != kljuc:
         stanje.zadnji_izrez = None
         rgb = _rgb(listic["vir"], viri)
-        if listic["avto"]:
+        if listic.get("rocna_potrditev"):
+            raise ValueError("Pred analizo je treba potrditi ročni izrez.")
+        if _isti_obris(listic):
             izvirnik, pts, pregled = izrezi_najdbo(rgb, listic["najdba"])
             listic["zacetek"] = pts
         else:
@@ -440,6 +479,8 @@ def _vrstica(listic, rezultat, parametri):
         "Izrez": "Samodejni" if listic["avto"] else "Ročni",
         "Vir": st.session_state.viri[listic["vir"]]["ime"],
         **parametri,
+        "Površina okvira (cm²)": u.okvir_cm2 if u else None,
+        "Veljavni delež (%)": 100 * u.povrsina_cm2 / u.okvir_cm2 if u else None,
     }
 
 
@@ -457,18 +498,27 @@ def _shrani(vrstice):
         if k not in BESEDILO:
             tabela[k] = pd.to_numeric(tabela[k], errors="coerce")
     stanje.tabela = tabela.sort_values("Št.", kind="stable").reset_index(drop=True)
-    stanje.verzija += 1
+    stanje.tabela["Št."] = stanje.tabela["Št."].astype("int64")
+    _obnovi_vrstice()
+
+
+def _besedilo(vrednost):
+    return "" if pd.isna(vrednost) else str(vrednost).strip()
+
+
+def _ime(vrednost, i):
+    return _besedilo(vrednost) or str(i)
 
 
 def _preimenuj(listic, novo):
     stanje = st.session_state
-    novo = str(novo or "").strip() or str(listic["st"])
+    novo = _ime(novo, listic["st"])
     if novo == listic["ime"]:
         return
     listic["ime"] = novo
     if not stanje.tabela.empty:
         stanje.tabela.loc[stanje.tabela["Št."] == listic["st"], "Ime lističa"] = novo
-        stanje.verzija += 1
+        _obnovi_vrstice()
     stanje.novo_ime += 1
 
 
@@ -481,7 +531,22 @@ def _nastavitev(listic, polje, kljuc):
 
 
 def _vnos_imena(listic, kljuc):
-    _preimenuj(listic, st.session_state[kljuc])
+    vrednost = st.session_state[kljuc]
+    if not _besedilo(vrednost) and listic["ime"] == str(listic["st"]):
+        st.session_state.novo_ime += 1
+    _preimenuj(listic, vrednost)
+
+
+def _uredi_izbor(vsi, kljuc):
+    stanje = st.session_state
+    ids = list(vsi)
+    for indeks, polja in stanje[kljuc].get("edited_rows", {}).items():
+        listic = vsi[ids[int(indeks)]]
+        if "Vključi" in polja:
+            listic["vkljucen"] = bool(polja["Vključi"])
+        if "Ime lističa" in polja:
+            _preimenuj(listic, polja["Ime lističa"])
+    stanje.novo_ime += 1
 
 
 def _imena_in_izbor(vsi):
@@ -503,20 +568,17 @@ def _imena_in_izbor(vsi):
                 for i, listic in vsi.items()
             ]
         )
-        urejeno = st.data_editor(
+        kljuc = f"izbor_{stanje.novo_ime}"
+        st.data_editor(
             seznam,
-            key=f"izbor_{stanje.novo_ime}",
+            key=kljuc,
             disabled=["Št.", "Vir", "Način", "Izrez"],
+            num_rows="fixed",
             hide_index=True,
+            on_change=_uredi_izbor,
+            args=(vsi, kljuc),
             **_POLNA_SIRINA_KWARGS,
         )
-        if not urejeno.equals(seznam):
-            for vrstica in urejeno.to_dict("records"):
-                listic = vsi[vrstica["Št."]]
-                listic["vkljucen"] = bool(vrstica["Vključi"])
-                _preimenuj(listic, vrstica["Ime lističa"])
-            stanje.novo_ime += 1
-            st.rerun()
 
 
 def _izbira(vsi):
@@ -557,15 +619,26 @@ def _dodaj_rocno(uid):
     _premik(_dodaj(uid))
 
 
-def _pregled(listic, viri):
+def _slika_za_pregled(uid, viri):
+    stanje = st.session_state
+    rgb = _rgb(uid, viri)
+    if stanje.mala_slika is None:
+        stanje.mala_slika = _pomanjsaj(rgb, 1560)
+    return stanje.mala_slika
+
+
+def _pregled(listic, predogled):
     stanje = st.session_state
     uid = listic["vir"]
     vir = stanje.viri[uid]
     skupina = vir["listici"]
     with st.expander(f"Pregled skena · {vir['ime']} ({len(skupina)})", expanded=len(skupina) > 1):
         levi, desni = st.columns([3, 2])
-        oznake = [(v["st"], v["zacetek"] if v["avto"] else v["oglisca"]) for v in skupina]
-        levi.image(narisi_pregled(_rgb(uid, viri), oznake, listic["st"]), **_POLNA_SIRINA_KWARGS)
+        oznake = [(v["st"], v["najdba"]["obris"] if _isti_obris(v) else v["oglisca"]) for v in skupina]
+        levi.image(narisi_pregled(predogled, oznake, listic["st"]), **_POLNA_SIRINA_KWARGS)
+        desni.caption(
+            "Pred prvim izrezom je prikazan ocenjeni obris. Po obdelavi lističa se prikaže natančnejša kontura."
+        )
         desni.markdown(f"**Izbrani listič {listic['st']}** je označen z rdečo.")
         desni.caption(
             "Številke ostanejo enake tudi ob preimenovanju. Manjkajoči listič lahko dodate ročno. Odvečne izločite iz paketa v seznamu imen."
@@ -600,6 +673,13 @@ def _rocni(listic, rgb):
         kljuc_slike=kljuc,
     )
     listic["oglisca"] = ((np.asarray(oglisca) * velikost + zacetek) / mera).round(9).tolist()
+    if listic.get("rocna_potrditev"):
+        if st.button("Potrdi ročni izrez", key=f"potrdi_{listic['st']}"):
+            listic["rocna_potrditev"] = False
+        else:
+            st.info("Premaknite oglišča na robove lističa in potrdite izrez.")
+    elif _isti_obris(listic):
+        st.caption("Do premika oglišč ostane merilna površina enaka samodejnemu izrezu.")
 
 
 def _umerjanje(listic, slika):
@@ -613,7 +693,7 @@ def _umerjanje(listic, slika):
         else "Razmerje odstopa od standardnega. Če poznate eno stranico, jo izberite spodaj."
     )
     st.caption(f"Izrez {max(h, w)} × {min(h, w)} px · razmerje {_fmt(razmerje)} · {predlog}")
-    kljuc = f"umeritev_{i}_{listic['reset']}_{verjetno}"
+    kljuc = f"umeritev_{i}_{listic['reset_umerjanja']}_{verjetno}"
     st.radio(
         "Umerjanje lističa",
         list(NACINI),
@@ -648,10 +728,8 @@ def _umerjanje(listic, slika):
         st.caption("Brez znane mere ni mogoče določiti praga 50 µm, površine ali gostote odtisov.")
     elif nacin == "standard" and not verjetno:
         st.warning("Preverite izrez. Pri izbranem načinu bosta uporabljeni obe standardni meri.")
-    if listic["nacin"] is not None and st.button("Ponovno uporabi samodejni predlog"):
-        listic["nacin"] = None
-        listic["reset"] += 1
-        st.rerun()
+    if listic["nacin"] is not None:
+        st.button("Ponovno uporabi samodejni predlog", on_click=_samodejno_umerjanje, args=(listic,))
 
 
 def _fmt(v):
@@ -670,12 +748,13 @@ def _meritve(u):
     if u:
         st.markdown(
             f"**{_fmt(u.daljsa_mm)} × {_fmt(u.krajsa_mm)} mm** · "
-            f"površina **{_fmt(u.povrsina_cm2)} cm²**"
+            f"analizirana površina **{_fmt(u.povrsina_cm2)} cm²**"
         )
-        if u.nacin == "standard":
-            st.caption("Uporabljeni sta nazivni meri standardnega lističa.")
-        else:
-            st.caption("Površina je izračunana iz veljavnih pikslov maske.")
+        naslov = "Nazivna površina" if u.nacin == "standard" else "Površina okvira"
+        st.caption(
+            f"{naslov} {_fmt(u.okvir_cm2)} cm² · veljavni delež {_fmt(100 * u.povrsina_cm2 / u.okvir_cm2)} %. "
+            "Gostota in pokritost veljata za isto označeno površino."
+        )
         st.markdown(f"Izvirna ločljivost **{_fmt(u.izvirna_px_mm)} px/mm** · prag ≥ 50 µm")
         if u.nacin == "standard":
             st.caption(
@@ -714,11 +793,37 @@ def _paket(izbor, viri, parametri):
         st.error("Napaka pri obdelavi lističa " + opis)
 
 
+@st.fragment
+def _oznacbe(slika, maska, u, podpis, ime):
+    # Premik drsnika osveži le to sliko, brez ponovne razčlenitve celotnega skena.
+    prosojnost = st.slider(
+        "Prekrivnost označb (%)",
+        0,
+        100,
+        80,
+        step=10,
+        key="prosojnost",
+        help="0 % skrije masko. Pri 100 % so vsi zaznani odtisi prekriti z rdečo.",
+    )
+    oznacena = obarvaj_kapljice_rdece(slika, maska, prosojnost)
+    st.image(prikaz_umerjanja(oznacena, u), output_format="PNG", **_POLNA_SIRINA_KWARGS)
+    st.download_button(
+        "Prenesi sliko z odtisi (.png)",
+        data=pripravi_png_slike(podpis, prosojnost, oznacena),
+        file_name=f"{ime}_analiza.png",
+        mime="image/png",
+    )
+
+
+def _samodejno_umerjanje(listic):
+    listic["nacin"] = None
+    listic["reset_umerjanja"] += 1
+
+
 def _listic(listic, viri, parametri):
     stanje = st.session_state
     i = listic["st"]
     uid = listic["vir"]
-    _pregled(listic, viri)
     levo, desno = st.columns(2, vertical_alignment="bottom")
     ime_kljuc = f"ime_{i}_{stanje.novo_ime}"
     levo.text_input(
@@ -734,6 +839,8 @@ def _listic(listic, viri, parametri):
             listic["reset"] += 1
     if not listic["avto"]:
         _rocni(listic, _rgb(uid, viri))
+        if listic.get("rocna_potrditev"):
+            return
     with st.spinner("Pripravljam izrez …"):
         izvirnik, pregled = _izrez(listic, viri)
     if pregled is not None:
@@ -749,27 +856,71 @@ def _listic(listic, viri, parametri):
         _meritve(u)
     with prikaz:
         st.markdown("**Pregled zaznanih odtisov**")
-        prosojnost = st.number_input("Prosojnost označb (%)", 0, 100, 75, step=5, key="prosojnost")
-        oznacena = obarvaj_kapljice_rdece(slika, maska, prosojnost)
-        st.image(oznacena, **_POLNA_SIRINA_KWARGS)
+        ime = re.sub(r"[^\w. -]+", "_", listic["ime"]).strip(". ") or str(i)
+        _oznacbe(slika, maska, u, _podpis(listic), ime)
         stolpci = st.columns(3 if u else 2)
         stolpci[0].metric("Vsi odtisi", str(stevilo))
         if u:
             stolpci[1].metric("Odtisi / cm²", _fmt(gostota))
         stolpci[-1].metric("Pokritost", f"{_fmt(pokritost)} %")
-        ime = re.sub(r"[^\w. -]+", "_", listic["ime"]).strip(". ") or str(i)
-        st.download_button(
-            "Prenesi sliko z odtisi (.png)",
-            data=pripravi_png_slike(_podpis(listic), prosojnost, oznacena),
-            file_name=f"{ime}_analiza.png",
-            mime="image/png",
-        )
+        if pokritost >= 85:
+            st.warning(
+                "Zelo velika pokritost. Pri redkih rumenih delih je ocena ozadja manj zanesljiva. Zlite odtise lahko aplikacija prešteje skupaj."
+            )
         if st.button("Shrani v preglednico", type="primary", **_POLNA_SIRINA_KWARGS):
             _shrani([_vrstica(listic, rezultat, parametri)])
             stanje.shranjeno[i] = _podpis(listic)
             st.toast(f"Shranjeno · {listic['ime']}")
 
 
+def _obnovi_vrstice():
+    stanje = st.session_state
+    stanje.verzija += 1
+    stanje.osnova = stanje.tabela.copy(deep=True)
+
+
+def _uredi_rezultate(vsi, kljuc):
+    """Streamlit hrani spremembe glede na nespremenjeno osnovo prikazane tabele."""
+    stanje = st.session_state
+    tabela = stanje.osnova.copy(deep=True)
+    prazno = False
+    for vrstica, spremembe in stanje[kljuc].get("edited_rows", {}).items():
+        idx = int(vrstica)
+        if not 0 <= idx < len(tabela):
+            continue
+        i = int(tabela.at[idx, "Št."])
+        for stolpec, vrednost in spremembe.items():
+            if stolpec not in tabela or stolpec == "Št.":
+                continue
+            if stolpec == "Ime lističa":
+                ime = _ime(vrednost, i)
+                prazno |= not _besedilo(vrednost)
+                vrednost = ime
+            tabela.at[idx, stolpec] = vrednost
+    # Upoštevaj tudi razveljavitev spremembe, ko je celica spet
+    # enaka izhodišču in je v edited_rows ni več.
+    for i, ime in zip(tabela["Št."], tabela["Ime lističa"]):
+        if i in vsi and ime != vsi[i]["ime"]:
+            vsi[i]["ime"] = ime
+            stanje.novo_ime += 1
+    stanje.tabela = tabela
+    if prazno:
+        # Samo pri praznem imenu moramo vrniti nadomestno vrednost v celico.
+        _obnovi_vrstice()
+
+
+def _odstrani_vrstice():
+    stanje = st.session_state
+    izbrane = stanje.get("brisanje_vrstic", [])
+    if izbrane:
+        stanje.tabela = stanje.tabela[~stanje.tabela["Št."].isin(izbrane)].reset_index(drop=True)
+        for i in izbrane:
+            stanje.shranjeno.pop(i, None)
+        stanje.brisanje_vrstic = []
+        _obnovi_vrstice()
+
+
+@st.fragment
 def _rezultati(vsi):
     stanje = st.session_state
     if stanje.tabela.empty:
@@ -786,30 +937,34 @@ def _rezultati(vsi):
             + ". Preglednica vsebuje zadnje shranjene meritve."
         )
     oblike = {k: st.column_config.NumberColumn(format="%.2f") for k in DECIMALNI}
-    urejena = st.data_editor(
-        stanje.tabela,
-        num_rows="dynamic",
+    oblike["Št."] = st.column_config.NumberColumn(format="%d", step=1)
+    kljuc = f"rezultati_{stanje.verzija}"
+    st.data_editor(
+        stanje.osnova,
+        num_rows="fixed",
         hide_index=True,
         disabled=["Št."],
         column_config=oblike,
-        key=f"rezultati_{stanje.verzija}",
+        key=kljuc,
+        on_change=_uredi_rezultate,
+        args=(vsi, kljuc),
         **_POLNA_SIRINA_KWARGS,
     )
-    if not urejena.equals(stanje.tabela):
-        stanje.tabela = urejena
-        for vrstica in urejena.to_dict("records"):
-            i, ime = vrstica["Št."], vrstica["Ime lističa"]
-            if i in vsi:
-                _preimenuj(vsi[i], ime if pd.notna(ime) else "")
-        stanje.verzija += 1
-        st.rerun()
-    if not urejena.empty:
-        st.download_button(
-            "Izvozi v Excel (.xlsx)",
-            data=_ustvari_excel_bajte(urejena),
-            file_name="Analiza_listicev.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    st.download_button(
+        "Izvozi v Excel (.xlsx)",
+        data=_ustvari_excel_bajte(stanje.tabela),
+        file_name="Analiza_listicev.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
+    with st.expander("Odstrani shranjene vrstice"):
+        imena = dict(zip(stanje.tabela["Št."], stanje.tabela["Ime lističa"]))
+        izbira = st.multiselect(
+            "Številke lističev",
+            list(imena),
+            key="brisanje_vrstic",
+            format_func=lambda i: f"{i} · {imena.get(i, '')}",
         )
+        st.button("Odstrani iz preglednice", disabled=not izbira, on_click=_odstrani_vrstice)
 
 
 _zacetno_stanje()
@@ -843,6 +998,7 @@ with galerija:
         "Naloži slike ali skene z več lističi",
         type=["jpg", "jpeg", "png", "bmp", "webp", "tif", "tiff", "heic", "heif"],
         accept_multiple_files=True,
+        key=f"galerija_{stanje.uvoz}",
         label_visibility="collapsed",
     )
     st.caption("Naložite eno ali več izvirnih slik. Na skenu naj bo med lističi viden presledek.")
@@ -853,6 +1009,16 @@ with kamera:
         stanje.kamera_slike.clear()
         st.rerun()
 
+if nalozene or stanje.kamera_slike:
+    st.button(
+        "Počisti vse naložene slike",
+        on_click=_pocisti_vse_slike,
+        help="Odstrani datoteke in fotografije iz trenutne seje skupaj z izrezi. Shranjene meritve v preglednici ostanejo.",
+    )
+    st.caption(
+        "Pri čiščenju se izbrišejo tudi neshranjeni izrezi. Shranjene meritve ostanejo v preglednici."
+    )
+
 # Datoteka se prebere šele ob dekodiranju. Isti imeni ne povzročita prepisovanja.
 viri = {"d_" + str(dat.file_id): (dat.name, dat) for dat in nalozene}
 viri.update(stanje.kamera_slike)
@@ -861,12 +1027,16 @@ vsi = {listic["st"]: listic for vir in stanje.viri.values() for listic in vir["l
 if vsi:
     st.divider()
     st.subheader(f"Lističi · {len(vsi)}")
-    _imena_in_izbor(vsi)
+    imena_mesto = st.container()
     izbrani = _izbira(vsi)
+    pregled_mesto = st.container()
     try:
         _listic(izbrani, viri, izbrani_parametri)
     except (ValueError, OSError, cv2.error) as napaka:
         st.error(f"Izreza ni mogoče obdelati. Preverite oglišča in umerjanje ({napaka}).")
+    # Manjšo sliko obdržimo med paketom. Na koncu zaradi obrisa ni
+    # treba znova dekodirati celotnega izbranega skena.
+    predogled = _slika_za_pregled(izbrani["vir"], viri)
     izbor = [listic for listic in vsi.values() if listic["vkljucen"]]
     if len(vsi) > 1:
         st.divider()
@@ -877,4 +1047,10 @@ if vsi:
             f"Analiziraj in shrani vse ({len(izbor)})", disabled=not izbor, **_POLNA_SIRINA_KWARGS
         ):
             _paket(izbor, viri, izbrani_parametri)
+    # Na vrhu strani je že rezerviran prostor. Najprej preberemo nova
+    # oglišča in način, šele nato izrišemo pregled in tabelo imen.
+    with imena_mesto:
+        _imena_in_izbor(vsi)
+    with pregled_mesto:
+        _pregled(izbrani, predogled)
 _rezultati(vsi)
