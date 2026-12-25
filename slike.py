@@ -702,6 +702,18 @@ def _je_sken(rgb):
     return np.mean((np.ptp(rob, axis=1) < 26) & (rob.max(axis=1) > 76)) > 0.58
 
 
+def _ozek_rob_skena(rgb, vzorec):
+    """Pri ozkem robu lahko že prvi korak vzorčenja preskoči vso sivo podlago."""
+    # Preverimo dejanski zunanji vrstici in stolpca pred pomanjšanjem.
+    strani = (rgb[0], rgb[-1], rgb[:, 0], rgb[:, -1])
+    svetle = [np.mean((np.ptp(a, axis=1) < 26) & (a.max(axis=1) > 76)) for a in strani]
+    if max(svetle) < 0.55:
+        return False
+    # Sam svetel rob na fotografiji še ni dokaz za tesno kadriran papir.
+    rumena, modra = _barve(vzorec, True)
+    return cv2.countNonZero(rumena | modra) >= 0.63 * rumena.size
+
+
 def _barve(rgb, foto):
     """Rumeni papir, vijolično-modri odtisi in posebej še temna modra na robu."""
     hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
@@ -936,21 +948,35 @@ def _oceni_najdbo(n, rumena, modra, w, h, foto, cist_papir=False):
         )
         if robne_lise < 0.025 * cv2.countNonZero(modra) and not je_standardni(b, a):
             zapolnjen = False
-    if (dotiki >= 3 or zasedba > 0.83) and not zapolnjen:
+    # Pri tesnem skenu je lahko na vsaki strani viden samo piksel podlage.
+    # Ne zahtevamo standardnega razmerja, saj je papir lahko odrezan.
+    tesen_sken = not foto and zasedba >= 0.60 and polnost >= 0.76 and delez >= 0.65
+    if (dotiki >= 3 or zasedba > 0.83) and not (zapolnjen or tesen_sken):
         return 0.0
-    if not foto and not zapolnjen and zasedba > 0.28 and delez_m < 0.01 and polnost < 0.85:
+    preveri_ozadje = foto and not zapolnjen
+    if preveri_ozadje or (delez_m > delez_r and zasedba < 0.60):
+        pas = cv2.subtract(cv2.dilate(m, np.ones((2 * rob + 1, 2 * rob + 1), np.uint8)), m)
+        velikost_pasu = max(1, cv2.countNonZero(pas))
+        # Modra lisa, ki jo obdaja rumeni papir, je odtis. To preverimo
+        # tudi pri predlogih modela in pri obrisih modrih skupin.
+        if delez_m > delez_r and cv2.countNonZero(rr & pas) > 0.55 * velikost_pasu:
+            return 0.0
+    if (
+        not foto
+        and not (zapolnjen or tesen_sken)
+        and zasedba > 0.28
+        and delez_m < 0.01
+        and polnost < 0.85
+    ):
         return 0.0
-    if foto and not zapolnjen:
+    if preveri_ozadje:
         if zasedba < 0.0015 or polnost < 0.65 or b / a > 8.5:
             return 0.0
         if delez < 0.18 or (delez_r < 0.018 and delez_m < 0.34):
             return 0.0
         if delez_m < 0.01 and (delez_r < 0.60 or polnost < 0.83 or b / a < 1.24):
             return 0.0
-        pas = cv2.subtract(cv2.dilate(m, np.ones((2 * rob + 1, 2 * rob + 1), np.uint8)), m)
-        zunanji = cv2.countNonZero(cv2.bitwise_and(cv2.bitwise_or(rr, mm), pas)) / max(
-            1, cv2.countNonZero(pas)
-        )
+        zunanji = cv2.countNonZero((rr | mm) & pas) / velikost_pasu
         if delez - zunanji < 0.13 and delez_m < 0.18:
             return 0.0
     if not foto and delez < 0.18:
@@ -995,7 +1021,7 @@ def _maska_modela(mala):
         return None, str(exc)
 
 
-def _temni_listici(mala, w, h):
+def _temni_listici(mala, w, h, rumena):
     """Rezervna pot za podosvetljen moder listič, tudi ob toplem barvnem odklonu."""
     r, g, b = cv2.split(mala)
     modrikasto = (b >= 18) & (b >= r) & (cv2.subtract(b, g) >= np.maximum(7, b // 5))
@@ -1026,6 +1052,8 @@ def _temni_listici(mala, w, h):
             notranja = np.zeros_like(sivine)
             cv2.fillConvexPoly(notranja, cv2.convexHull(kont), 255)
             pas = cv2.subtract(cv2.dilate(notranja, jedro), notranja)
+            if cv2.countNonZero(rumena & pas) > 0.55 * cv2.countNonZero(pas):
+                continue  # Tudi zadnja rezervna pot mora zavrniti lise na rumenem papirju.
             kontrast = cv2.mean(sivine, mask=pas)[0] - cv2.mean(sivine, mask=notranja)[0]
             podpora = cv2.mean(gostota, mask=notranja)[0] - cv2.mean(gostota, mask=pas)[0]
             if kontrast >= 13 and podpora > 0.12:
@@ -1045,7 +1073,8 @@ def poisci_listice(slika_rgb, diagnostika=None):
     h, w = slika_rgb.shape[:2]
     # Vzorčenje roba v nizki ločljivosti ne prebere celotnega velikega skena.
     korak = max(1, max(h, w) // 520)
-    foto = not _je_sken(slika_rgb[::korak, ::korak])
+    vzorec_roba = slika_rgb[::korak, ::korak]
+    foto = not (_je_sken(vzorec_roba) or _ozek_rob_skena(slika_rgb, vzorec_roba))
     mala = _pomanjsaj(slika_rgb, 1650 if foto else 2600)
     rumena, modra = _barve(mala, foto)
     osnovna = cv2.bitwise_or(rumena, modra)
@@ -1107,7 +1136,7 @@ def poisci_listice(slika_rgb, diagnostika=None):
             k = max(5, round(min(mala.shape[:2]) * 0.009) | 1)
             preveri(cv2.morphologyEx(osnovna, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8)), "wsp")
     if foto and not predlogi:
-        predlogi.extend(_temni_listici(mala, w, h))
+        predlogi.extend(_temni_listici(mala, w, h, rumena))
     if diagnostika is not None:
         diagnostika.update(foto=foto, model=uporabi_model, napaka_modela=bool(napaka))
     najdbe = _izlocanje_prekrivanj(predlogi)
@@ -1261,6 +1290,76 @@ def _obris_fotografije(rgb, groba, kontura):
     return maska
 
 
+def _senca_ob_stranici(rgb, papir, cilj, kratka, svetlost):
+    """Sledi kratkim prečnim profilom od prvega veljavnega piksla proti papirju."""
+    h, w = papir.shape
+    globina = min(h - 1, max(6, min(96, round(0.038 * kratka))))
+    zacetek = papir.argmax(axis=0)
+    x = np.arange(w)
+    d = np.arange(globina + 1)[:, None]
+    y = np.minimum(h - 1, zacetek + d)
+    r, g, b = rgb[y, x].astype(np.int16).transpose(2, 0, 1)
+    # Senca pokrova je lahko črna, rjava ali rahlo hladno obarvana.
+    # Odločna modrina ob robu je samostojen dokaz za odtis na papirju.
+    modro = (b >= 32) & (b - np.maximum(r, g) >= np.maximum(18, b // 5))
+    rg = np.minimum(r, g)
+    rumeno = (rg >= 0.66 * svetlost) & (rg - b >= np.maximum(18, rg // 5))
+    opora = (rumeno | modro) & (papir[y, x] > 0)
+    meja = np.where(opora.any(axis=0), opora.argmax(axis=0), globina + 1)
+    temno = (np.maximum(np.maximum(r, g), b) < 0.57 * svetlost) & ~modro
+    sled = (meja <= globina) & np.any(temno & (d < meja), axis=0)
+    # Kratki odseki ne zadoščajo. Večje skoraj črne lise sežejo globlje
+    # od pregledanega pasu in same ne morejo določiti meje sence.
+    najmanj = max(15, round(0.23 * kratka))
+    if np.count_nonzero(sled) < 0.45 * najmanj:
+        return
+    vrzel = max(5, round(0.085 * kratka) | 1)
+    pasovi = cv2.morphologyEx(
+        sled[None].astype(np.uint8), cv2.MORPH_CLOSE, np.ones((1, vrzel), np.uint8)
+    )[0]
+    robovi = np.flatnonzero(np.diff(pasovi, prepend=0, append=0))
+    for od, do in robovi.reshape(-1, 2):
+        if do - od < najmanj or np.mean(sled[od:do]) < 0.45:
+            continue
+        # Zaključek sence v oglišču je lahko pomešan s svetlo podlago.
+        podaljsek = max(2, round(0.012 * kratka))
+        od, do = max(0, od - podaljsek), min(w, do + podaljsek)
+        # Izloči posamezne globoke vdore v temen odtis. Upoštevaj tudi
+        # mesta, kjer je bil rob že pravilen in se papir začne takoj.
+        k = max(5, round(0.13 * kratka) | 1)
+        debelina = meja[None, od:do].astype(np.uint8)
+        vodilo = cv2.morphologyEx(
+            cv2.medianBlur(debelina, 5), cv2.MORPH_OPEN, np.ones((1, k), np.uint8)
+        )[0].astype(int)
+        # Interpoliramo med izmerjenimi robovi papirja čez temne odtise.
+        tocke = np.flatnonzero(sled[od:do] & (meja[od:do] <= np.maximum(2, vodilo))) + od
+        if tocke.size < 0.24 * (do - od):
+            continue
+        polozaj = zacetek[tocke] + meja[tocke]
+        ciljna = np.interp(x[od:do], tocke, polozaj)
+        globine = np.rint(ciljna).astype(int) - zacetek[od:do]
+        rez = np.minimum(meja[od:do], np.minimum(globine, vodilo + 2))
+        izbrisi = (d < rez) & ~modro[:, od:do]
+        i, j = np.nonzero(izbrisi)
+        cilj[y[i, j + od], j + od] = 0
+
+
+def _izloci_senco_skenerja(rgb, papir, cilj):
+    """Obravnava le dolge, ozke pasove na zunanjem robu dejanske maske."""
+    kratka = min(papir.shape)
+    if kratka < 32:
+        return
+    korak = max(1, max(papir.shape) // 400)
+    vzorec = rgb[::korak, ::korak][papir[::korak, ::korak] > 0]
+    if not vzorec.size:
+        return
+    svetlost = float(np.clip(np.percentile(vzorec[:, 1], 90), 110, 230))
+    for obrni in range(4):
+        _senca_ob_stranici(
+            np.rot90(rgb, obrni), np.rot90(papir, obrni), np.rot90(cilj, obrni), kratka, svetlost
+        )
+
+
 def _lokalna_maska(rgb, kontura, najdba):
     """Poišče obris samo v bližini izbrane najdbe. Sosednji lističi ostanejo ločeni."""
     groba = np.zeros(rgb.shape[:2], np.uint8)
@@ -1292,6 +1391,7 @@ def _lokalna_maska(rgb, kontura, najdba):
     maska[
         (pas > 0) & (modra == 0) & (rumena == 0) & ~modrikasto & ~_zelo_temen_odtis(r, g, b) & podlaga
     ] = 0
+    _izloci_senco_skenerja(rgb, maska, maska)
     return maska
 
 
@@ -1995,6 +2095,16 @@ def analiziraj_kapljice(izoliran_rgba, umeritev, obcutljivost=None):
     r, g, b = cv2.split(slika_rgb)
     rumen_rob = (b_lab >= 146) & (g > b)
     primes = (b_lab >= 126) & (cv2.min(r, g) >= b) & (cv2.min(r, g) >= 32)
+    # Na poševnem robu lahko po poravnavi ostanejo še kratki rjavi
+    # ali sivi odseki debeline enega piksla brez opore v notranjosti.
+    skrajni_rob = cv2.erode(
+        maska_listica, np.ones((3, 3), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0
+    ) == 0
+    primes |= skrajni_rob & (
+        ((cv2.subtract(r, b) >= 16) & (cv2.subtract(g, b) >= 5))
+        | ((cv2.min(r, g) >= 32) & (cv2.subtract(b, cv2.min(r, g)) <= 9))
+    )
+    del skrajni_rob
     # Skoraj črna ali siva lisa, ki seže s papirja do roba, ima v
     # notranjosti oporo. Ohranimo njen rob tudi pri nizki nasičenosti.
     opora = surova_maska.copy()
@@ -2045,6 +2155,7 @@ def analiziraj_kapljice(izoliran_rgba, umeritev, obcutljivost=None):
         _obnovi_blede_odtise(
             surova_maska, slika_rgb, b_lab, padec_barva, med_b_cisto, veljavni_indeksi, faktor_loc
         )
+    _izloci_senco_skenerja(slika_rgb, maska_listica, surova_maska)
     _izloci_robne_crte(surova_maska, slika_rgb, maska_listica, faktor_loc)
 
     ref_jedro_sig = None
