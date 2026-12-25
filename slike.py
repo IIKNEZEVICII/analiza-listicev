@@ -1290,7 +1290,40 @@ def _obris_fotografije(rgb, groba, kontura):
     return maska
 
 
-def _senca_ob_stranici(rgb, papir, cilj, kratka, svetlost):
+def _ravni_rob(zacetek, meja, sled, temna, kratka):
+    """Meja sence v koordinatah slike, tudi če začetna maska vzdolž nje niha."""
+    # Uporabimo prehod iz res temnega pasu na papir. Pri stiku s skoraj
+    # črnim odtisom je prehod lahko globlje v papirju. Takih meritev ne
+    # uporabimo za določitev premice.
+    x = np.arange(len(meja))
+    y = zacetek + meja
+    tocke = np.flatnonzero(sled & temna)
+    najmanj = max(12, 0.16 * kratka, 0.28 * len(x))
+    if tocke.size < najmanj:
+        return None
+    odmik = max(1.5, 0.004 * kratka)
+    for _ in range(2):
+        pts = np.column_stack((tocke, y[tocke])).astype(np.float32)
+        vx, vy, x0, y0 = cv2.fitLine(pts, cv2.DIST_WELSCH, 0, 0.01, 0.001).ravel()
+        if abs(vx) < 0.55:
+            return None
+        premica = y0 + (x - x0) * (vy / vx)
+        tocke = np.flatnonzero(sled & (np.abs(y - premica) <= odmik))
+        if tocke.size < najmanj or np.ptp(tocke) < 0.60 * len(x):
+            return None
+    # Na dobro vidnem robu uporabimo dejanski prehod. Pri temnih lisah
+    # upoštevamo sosednja prehoda, pri ogliščih pa naklon cele stranice.
+    odmiki = (y - premica)[tocke]
+    if np.percentile(np.abs(odmiki), 85) < 0.45:
+        # Na ravnem robu celo en piksel globok skok lahko pripada odtisu.
+        razlika = np.median(odmiki)
+    else:
+        razlika = np.interp(x, tocke, odmiki)
+    rez = np.rint(premica + razlika).astype(int) - zacetek
+    return np.minimum(meja, np.maximum(0, rez))
+
+
+def _senca_ob_stranici(rgb, papir, cilj, kratka, svetlost, samo_ravni):
     """Sledi kratkim prečnim profilom od prvega veljavnega piksla proti papirju."""
     h, w = papir.shape
     globina = min(h - 1, max(6, min(96, round(0.038 * kratka))))
@@ -1306,8 +1339,10 @@ def _senca_ob_stranici(rgb, papir, cilj, kratka, svetlost):
     rumeno = (rg >= 0.66 * svetlost) & (rg - b >= np.maximum(18, rg // 5))
     opora = (rumeno | modro) & (papir[y, x] > 0)
     meja = np.where(opora.any(axis=0), opora.argmax(axis=0), globina + 1)
-    temno = (np.maximum(np.maximum(r, g), b) < 0.57 * svetlost) & ~modro
-    sled = (meja <= globina) & np.any(temno & (d < meja), axis=0)
+    vrh = np.maximum(np.maximum(r, g), b)
+    temno = (vrh < 0.57 * svetlost) & ~modro & (d < meja)
+    sled = (meja <= globina) & np.any(temno, axis=0)
+    crna = np.any(temno & (vrh < 0.38 * svetlost), axis=0)
     # Kratki odseki ne zadoščajo. Večje skoraj črne lise sežejo globlje
     # od pregledanega pasu in same ne morejo določiti meje sence.
     najmanj = max(15, round(0.23 * kratka))
@@ -1319,32 +1354,37 @@ def _senca_ob_stranici(rgb, papir, cilj, kratka, svetlost):
     )[0]
     robovi = np.flatnonzero(np.diff(pasovi, prepend=0, append=0))
     for od, do in robovi.reshape(-1, 2):
-        if do - od < najmanj or np.mean(sled[od:do]) < 0.45:
+        podpora = np.mean(sled[od:do])
+        if do - od < najmanj or podpora < 0.28:
             continue
         # Zaključek sence v oglišču je lahko pomešan s svetlo podlago.
         podaljsek = max(2, round(0.012 * kratka))
         od, do = max(0, od - podaljsek), min(w, do + podaljsek)
-        # Izloči posamezne globoke vdore v temen odtis. Upoštevaj tudi
-        # mesta, kjer je bil rob že pravilen in se papir začne takoj.
-        k = max(5, round(0.13 * kratka) | 1)
-        debelina = meja[None, od:do].astype(np.uint8)
-        vodilo = cv2.morphologyEx(
-            cv2.medianBlur(debelina, 5), cv2.MORPH_OPEN, np.ones((1, k), np.uint8)
-        )[0].astype(int)
-        # Interpoliramo med izmerjenimi robovi papirja čez temne odtise.
-        tocke = np.flatnonzero(sled[od:do] & (meja[od:do] <= np.maximum(2, vodilo))) + od
-        if tocke.size < 0.24 * (do - od):
-            continue
-        polozaj = zacetek[tocke] + meja[tocke]
-        ciljna = np.interp(x[od:do], tocke, polozaj)
-        globine = np.rint(ciljna).astype(int) - zacetek[od:do]
-        rez = np.minimum(meja[od:do], np.minimum(globine, vodilo + 2))
+        rez = _ravni_rob(zacetek[od:do], meja[od:do], sled[od:do], crna[od:do], kratka)
+        if rez is None:
+            if samo_ravni or podpora < 0.45:
+                continue
+            # Izloči posamezne globoke vdore v temen odtis. Upoštevaj tudi
+            # mesta, kjer je bil rob že pravilen in se papir začne takoj.
+            k = max(5, round(0.13 * kratka) | 1)
+            debelina = meja[None, od:do].astype(np.uint8)
+            vodilo = cv2.morphologyEx(
+                cv2.medianBlur(debelina, 5), cv2.MORPH_OPEN, np.ones((1, k), np.uint8)
+            )[0].astype(int)
+            # Interpoliramo med izmerjenimi robovi papirja čez temne odtise.
+            tocke = np.flatnonzero(sled[od:do] & (meja[od:do] <= np.maximum(2, vodilo))) + od
+            if tocke.size < 0.24 * (do - od):
+                continue
+            polozaj = zacetek[tocke] + meja[tocke]
+            ciljna = np.interp(x[od:do], tocke, polozaj)
+            globine = np.rint(ciljna).astype(int) - zacetek[od:do]
+            rez = np.minimum(meja[od:do], np.minimum(globine, vodilo + 2))
         izbrisi = (d < rez) & ~modro[:, od:do]
         i, j = np.nonzero(izbrisi)
         cilj[y[i, j + od], j + od] = 0
 
 
-def _izloci_senco_skenerja(rgb, papir, cilj):
+def _izloci_senco_skenerja(rgb, papir, cilj, samo_ravni=False):
     """Obravnava le dolge, ozke pasove na zunanjem robu dejanske maske."""
     kratka = min(papir.shape)
     if kratka < 32:
@@ -1356,7 +1396,12 @@ def _izloci_senco_skenerja(rgb, papir, cilj):
     svetlost = float(np.clip(np.percentile(vzorec[:, 1], 90), 110, 230))
     for obrni in range(4):
         _senca_ob_stranici(
-            np.rot90(rgb, obrni), np.rot90(papir, obrni), np.rot90(cilj, obrni), kratka, svetlost
+            np.rot90(rgb, obrni),
+            np.rot90(papir, obrni),
+            np.rot90(cilj, obrni),
+            kratka,
+            svetlost,
+            samo_ravni,
         )
 
 
@@ -1365,7 +1410,10 @@ def _lokalna_maska(rgb, kontura, najdba):
     groba = np.zeros(rgb.shape[:2], np.uint8)
     cv2.fillPoly(groba, [kontura], 255)
     if najdba["foto"]:
-        return _obris_fotografije(rgb, groba, kontura)
+        maska = _obris_fotografije(rgb, groba, kontura)
+        # Zelo tesen sken s temno podlago lahko pride po poti fotografije.
+        _izloci_senco_skenerja(rgb, maska, maska, samo_ravni=True)
+        return maska
     rumena, modra = _barve(rgb, False)
     barva = cv2.bitwise_or(rumena, modra)
     odprta = cv2.morphologyEx(barva, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
@@ -1738,6 +1786,109 @@ def _izloci_senco_rumenega_roba(signal, rgb, b_lab, maska_listica):
     signal[izloceni[oznake]] = 0.0
 
 
+def _tanke_blede_sledi(podpora, notranjost, blizu, merilo):
+    """Ohrani zvezno barvno sled, ki je po pomanjšanju skena široka le še 1–2 px."""
+    jedro = podpora & ~blizu & (notranjost > 0)
+    dolzina = round(10 * merilo)
+    if np.count_nonzero(jedro) < dolzina:
+        return None
+    n, ozn, mere, _ = cv2.connectedComponentsWithStats(jedro.astype(np.uint8))
+    # Preverimo ravnost in širino same barvne sledi. Ne zapolnjujemo
+    # vrzeli, saj bi tak postopek združil tudi dve ločeni kapljici.
+    kandidati = (mere[:, 4] >= dolzina) & (np.maximum(mere[:, 2], mere[:, 3]) >= 0.7 * dolzina)
+    kandidati[0] = False
+    izbrani = np.zeros(n, bool)
+    for i in np.flatnonzero(kandidati):
+        x, y, w, h, st = mere[i]
+        if max(w, h) > 0.4 * max(jedro.shape) or st > 4 * max(w, h):
+            continue
+        kos = (ozn[y : y + h, x : x + w] == i).astype(np.uint8)
+        a, d = sorted(cv2.minAreaRect(cv2.findNonZero(kos))[1])
+        if d >= dolzina and a <= 1.2 * merilo and st >= 0.9 * d:
+            izbrani[i] = True
+    return izbrani[ozn] if izbrani.any() else None
+
+
+def _svetli_razmazi(rgb, cisto, veljavni, b_lab, med_b, padec, barva, faktor, povecava):
+    """Iščemo sklenjene spremembe odtenka na sicer še rumenem papirju."""
+    if med_b < 150:
+        return None
+    vzorec = rgb[::6, ::6][cisto[::6, ::6]]
+    if len(vzorec) < 32:
+        return None
+    r0, g0, _ = np.median(vzorec, axis=0)
+    if min(r0, g0) < 90:
+        return None
+    # Pri senci se R in G običajno znižata v podobnem razmerju.
+    # Pri zelenkastem razmazu pade R močneje. Pri zelo svetli sledi
+    # lahko prevlada izguba rumene barve brez znatne potemnitve.
+    r, g, b = cv2.split(rgb)
+    zelen = (g.astype(np.float32) - r * np.float32(g0 / r0)) >= 7
+    bled = (b >= 95) & (barva >= 25) & (barva > 1.32 * padec)
+    podpora = (
+        veljavni
+        & (r >= 78)
+        & (g >= 77)
+        & (b_lab <= med_b - 8)
+        & (barva >= 16)
+        & (padec >= 5)
+        & (zelen | bled)
+    )
+    # Sled mora biti vidna tudi v izvirni ločljivosti. Ne širimo je v
+    # okolico in ne zapiramo rumenih vrzeli med sosednjimi odtisi.
+    merilo = max(faktor, math.sqrt(povecava))
+    dolzina = max(9, round(10 * merilo))
+    najmanj = max(20, round(19 * merilo**2))
+    tanke = faktor >= 1.5 and povecava <= 1.01
+    if np.count_nonzero(podpora) < (dolzina if tanke else najmanj):
+        return None
+    # Tanke obrobe zaradi ostrenja in stiskanja slike nimajo lastnega
+    # jedra stran od temne kapljice. Stik na enem koncu je dopusten.
+    k = max(3, round(3 * merilo) | 1)
+    temno = (r < 78) | (g < 77)
+    blizu = cv2.dilate(temno.astype(np.uint8), np.ones((k, k), np.uint8)) > 0
+    maska = podpora.astype(np.uint8) * 255
+    gostota = cv2.blur(maska, (k, k))
+    maska[gostota < 75] = 0
+    n, ozn, mere, _ = cv2.connectedComponentsWithStats(maska)
+    # Svetel prehod papirja v podlago po zasuku ni razmaz. Zahtevamo
+    # lastno jedro v notranjosti, pri štetju pa ohranimo tudi njegov rob.
+    rob = max(3, math.ceil(2.5 * merilo))
+    notranjost = cv2.erode(
+        veljavni.astype(np.uint8),
+        np.ones((2 * rob + 1, 2 * rob + 1), np.uint8),
+        borderType=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
+    jedra = np.bincount(ozn[(gostota >= 165) & ~blizu & podpora & (notranjost > 0)], minlength=n)
+    izbrani = np.zeros(n, bool)
+    kandidati = (
+        (mere[:, 4] >= najmanj)
+        & (np.maximum(mere[:, 2], mere[:, 3]) >= dolzina)
+        & (jedra >= np.maximum(0.18 * mere[:, 4], merilo**2 * 4))
+    )
+    kandidati[0] = False
+    for i in np.flatnonzero(kandidati):
+        x, y, w, h, st = mere[i]
+        okno = np.s_[y : y + h, x : x + w]
+        delcek = (ozn[okno] == i).astype(np.uint8)
+        a, d = sorted(cv2.minAreaRect(cv2.findNonZero(delcek))[1])
+        if d > 0.40 * max(rgb.shape[:2]):
+            continue
+        if d < 1.6 * max(1, a) and (jedra[i] < 0.38 * st or st < 2 * najmanj):
+            continue
+        if st < 0.20 * (a + 1) * (d + 1) or st < 1.55 * merilo * d:
+            continue
+        izbrani[i] = True
+    rezultat = izbrani[ozn] if izbrani.any() else None
+    if tanke:
+        del ozn
+        tanka = _tanke_blede_sledi(podpora & bled & (r >= 150) & (g >= 120), notranjost, blizu, merilo)
+        if tanka is not None:
+            return tanka if rezultat is None else rezultat | tanka
+    return rezultat
+
+
 def _obnovi_blede_odtise(maska, rgb, b_lab, padec_barva, med_b, veljavni, faktor):
     """Obnovi večje enotne svetle lise po barvi, če se je svetlostni signal razdrobil.
 
@@ -1984,8 +2135,18 @@ def analiziraj_kapljice(izoliran_rgba, umeritev, obcutljivost=None):
     signal[~veljavni_indeksi] = 0.0
 
     # Gladko podaljšanje signala čez rob konture prepreči umetne robne artefakte pri filtrih
+    razmazi = None
     if ima_barvni_kontrast and not redka_rumena:
+        razmazi = _svetli_razmazi(
+            slika_rgb, maska_cisto, veljavni_indeksi, b_lab, med_b_cisto, padec_oster,
+            padec_barva, faktor_loc, povecava_povrsine
+        )
+        if razmazi is not None:
+            prvotni = signal[razmazi]
         _izloci_senco_rumenega_roba(signal, slika_rgb, b_lab, maska_listica)
+        if razmazi is not None:
+            signal[razmazi] = prvotni
+            del prvotni
     signal_pad = _razsiri_rob_signala(signal, veljavni_indeksi, sigma_razsiritev=4.0 * faktor_loc)
 
     # 4. Robustna ocena šuma ozadja (MAD za svetlostni in barvni kanal na čistih rumenih pikslih)
@@ -2018,9 +2179,7 @@ def analiziraj_kapljice(izoliran_rgba, umeritev, obcutljivost=None):
         f_obc = 1.0 - 0.45 * delez
         f_sum = 1.0 - 0.25 * delez
     else:
-        delez = (PRIVZETA_OBCUTLJIVOST_STANDARD - obc_efektivna) / (
-            PRIVZETA_OBCUTLJIVOST_STANDARD - 1.0
-        )
+        delez = (PRIVZETA_OBCUTLJIVOST_STANDARD - obc_efektivna) / (PRIVZETA_OBCUTLJIVOST_STANDARD - 1.0)
         f_obc = 1.0 + 1.80 * delez
         f_sum = 1.0 + 1.20 * delez
 
@@ -2155,6 +2314,8 @@ def analiziraj_kapljice(izoliran_rgba, umeritev, obcutljivost=None):
         _obnovi_blede_odtise(
             surova_maska, slika_rgb, b_lab, padec_barva, med_b_cisto, veljavni_indeksi, faktor_loc
         )
+    if razmazi is not None:
+        surova_maska[razmazi] = 255
     _izloci_senco_skenerja(slika_rgb, maska_listica, surova_maska)
     _izloci_robne_crte(surova_maska, slika_rgb, maska_listica, faktor_loc)
 
@@ -2191,6 +2352,24 @@ def analiziraj_kapljice(izoliran_rgba, umeritev, obcutljivost=None):
             povecava_povrsine,
             majhen_prag,
         )
+    if umerjeno and razmazi is not None and not majhen_prag:
+        # Na prehodu v bledi razmaz se lahko zaradi šuma odcepi droben
+        # rob brez lastnega jedra. Ne posegamo v sosednje močne odtise.
+        rob = cv2.dilate(razmazi.astype(np.uint8), np.ones((5, 5), np.uint8))
+        stiki = np.unique(oznake[(rob > 0) & ~razmazi])
+        for i in stiki:
+            if not i or statistika[i, cv2.CC_STAT_AREA] > 1.6 * prag_fizicni:
+                continue
+            x, y, dx, dy, _ = statistika[i]
+            okno = np.s_[y : y + dy, x : x + dx]
+            pike = oznake[okno] == i
+            if (
+                np.max(signal[okno][pike]) < 0.10 * referenca
+                and np.max(padec_barva[okno][pike]) < 0.15 * referenca
+            ):
+                zavrni[i] = True
+        del rob
+    del razmazi
     veljavne_oznake = np.zeros(st_oznak, dtype=bool)
     stevilo_odtisov = 0
     povrsina_kapljic_px = 0
