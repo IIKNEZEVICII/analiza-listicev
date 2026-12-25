@@ -1718,6 +1718,78 @@ def _izloci_robne_crte(maska, rgb, papir, faktor):
     maska[crte[ozn] & (ostanek > 0)] = 0
 
 
+def _sum_na_papirju(kanal, cisto, razmik):
+    """Robustna ocena šuma na papirju pred rezanjem negativnih odmikov na nič."""
+    # Upoštevamo le okolice brez velikih barvnih prehodov. Skupni premik
+    # svetlosti (senca) ne vpliva na razliko med sosednjima piksloma.
+    # Po interpolaciji so sosedi med seboj odvisni. Uporabimo razmik
+    # najmanj enega izvirnega piksla.
+    par = cisto[::3, razmik:] & cisto[::3, :-razmik]
+    if np.count_nonzero(par) < 64:
+        return 0.0
+    razlika = (kanal[::3, razmik:] - kanal[::3, :-razmik])[par]
+    sigma = float(np.median(np.abs(razlika - np.median(razlika)))) * 1.4826 / math.sqrt(2.0)
+    # Bilinearna povečava zgladi razlike. Pri dveh enakomerno vzorčenih
+    # oseh znaša pričakovani faktor za neodvisen šum približno 2/3.
+    return sigma if razmik == 1 else 1.5 * sigma
+
+
+def _preveri_drobne(
+    oznake,
+    statistika,
+    signal,
+    padec_barva,
+    b_lab,
+    med_b,
+    referenca,
+    sum_papirja,
+    faktor,
+    povecava,
+    majhen_prag,
+):
+    """Izloči šum in šibke spremljevalne lise. Ohranimo celotno potrjeno komponento."""
+    st = len(statistika)
+    povrsine = statistika[:, cv2.CC_STAT_AREA]
+    majhne = povrsine <= 36 * max(faktor**2, povecava)
+    majhne[0] = False
+    zavrni = np.zeros(st, dtype=bool)
+    if not np.any(majhne):
+        return zavrni
+    # Površina je izražena v delovnih pikslih. Pri povečavi lahko en
+    # vzorec tipala zavzame več pikslov, tudi v tanki podolgovati lisi.
+    y, x = np.nonzero(majhne[oznake])
+    ozn = oznake[y, x]
+    sig = signal[y, x]
+    barva = padec_barva[y, x]
+    rumenost = b_lab[y, x]
+    moder = (rumenost <= min(145, med_b - 19)) & (barva >= 0.15 * referenca)
+    meja = min(0.30 * referenca, max(0.105 * referenca, 6 * sum_papirja))
+    izrazit = (sig >= meja) | moder | (barva >= max(0.18 * referenca, 7.0 * sum_papirja))
+    neopazne = np.bincount(ozn[izrazit], minlength=st) == 0
+    zavrni |= majhne & neopazne
+    if majhen_prag:
+        # Motnje JPEG so pogosto razpotegnjene in segajo več izvirnih pikslov
+        # od močnega jedra. Barvno samostojnih lis ne združujemo s sosedom.
+        k = min(64, max(3, round(8 * math.sqrt(povecava))))
+        mocna = cv2.compare(signal, float(0.46 * referenca), cv2.CMP_GE)
+        blizu = cv2.dilate(mocna, np.ones((2 * k + 1, 2 * k + 1), np.uint8))[y, x] != 0
+        ob_jedru = np.bincount(ozn[blizu], minlength=st) > 0
+        dovolj_vzorcev = povrsine[ozn] >= 1.5 * povecava
+        svoje_jedro = (sig >= 0.39 * referenca) | (rumenost <= 125) | (dovolj_vzorcev & moder)
+        # Več sosednjih vzorcev s skladno spremembo obeh kanalov lahko
+        # tvori pravi bled odtis tudi v neposredni bližini temnejšega.
+        skladno = (sig >= 0.145 * referenca) & (barva >= 0.14 * referenca)
+        podpora = np.bincount(ozn[skladno], minlength=st)
+        # Posamezna barvna konica tik ob večjem odtisu je lahko posledica
+        # podvzorčenja JPEG. Barvna sprememba mora imeti prostorsko oporo.
+        izrazita_barva = np.bincount(ozn[barva >= 0.35 * referenca], minlength=st)
+        bledi = podpora >= np.maximum(3.5 * povecava, 0.35 * povrsine)
+        bledi |= izrazita_barva >= 1.5 * povecava
+        brez_jedra = (np.bincount(ozn[svoje_jedro], minlength=st) == 0) & ~bledi
+        zavrni |= majhne & ob_jedru & brez_jedra & (povrsine <= 36 * povecava)
+    return zavrni
+
+
 def analiziraj_kapljice(izoliran_rgba, umeritev, obcutljivost=None):
     """Ohrani večstopenjsko zaznavo. Merilo izračuna po dejanskem vzorčenju obeh osi."""
     slika_rgb = izoliran_rgba[:, :, :3]
@@ -1791,6 +1863,18 @@ def analiziraj_kapljice(izoliran_rgba, umeritev, obcutljivost=None):
     padec_oster = np.clip(ozadje_oster - oster_kanal, 0.0, 255.0)
     padec_barva = np.clip(ozadje_barva - barvni_kanal, 0.0, 255.0)
 
+    povecava_povrsine = 1.0
+    if umerjeno:
+        povecava_povrsine = max(
+            1.0, px_na_mm_x * px_na_mm_y / (umeritev.izvirna_x * umeritev.izvirna_y)
+        )
+    # Ločimo fizični prag od najmanjše možne binarne oznake (en piksel).
+    # Pri 600 DPI znaša prag približno 1,10 px², pri 20 px/mm le 0,785 px².
+    prag_fizicni = prag_50_um(px_na_mm_x, px_na_mm_y) if umerjeno else 0.0
+    min_povrsina_px = max(1.0, prag_fizicni)
+    majhen_prag = umerjeno and prag_fizicni <= 1.5
+    razmik = math.ceil(math.sqrt(povecava_povrsine))
+    sum_papirja = _sum_na_papirju(oster_kanal, maska_cisto, razmik) if umerjeno else 0.0
     del ozadje_barva, barvni_kanal, oster_kanal
     padec_oster[~veljavni_indeksi] = 0.0
     padec_barva[~veljavni_indeksi] = 0.0
@@ -1874,12 +1958,6 @@ def analiziraj_kapljice(izoliran_rgba, umeritev, obcutljivost=None):
     ni_halo_drobni = (signal >= 0.35 * lokalni_vrh_drobni) | je_absolutno_moder
     maska_jedra = np.where((signal >= prag_jedro) & ni_zunanji_halo, 255, 0).astype(np.uint8)
 
-    # Po povečavi lahko interpolacija ob močnem odtisu ustvari ločene šibke pike.
-    # Preverjamo samo odseke, manjše od enega IZVIRNEGA piksla, v bližini vrha.
-    povecava_povrsine = 1.0
-    if umerjeno and umeritev.izvirna_px_mm < MIN_PX_MM:
-        povecava_povrsine = px_na_mm_x * px_na_mm_y / (umeritev.izvirna_x * umeritev.izvirna_y)
-        sibek_rob = signal < 0.30 * lokalni_vrh
     del lokalni_vrh, lokalni_vrh_drobni, ni_zunanji_halo
 
     # Drobni odtisi morajo biti pravi lokalni vrhovi (signal > gladko_ozko)
@@ -1908,12 +1986,23 @@ def analiziraj_kapljice(izoliran_rgba, umeritev, obcutljivost=None):
     surova_maska = cv2.bitwise_or(maska_jedra, maska_drobna)
     surova_maska = cv2.bitwise_or(surova_maska, maska_podolgovata)
     surova_maska = cv2.bitwise_and(surova_maska, maska_listica)
-    # Ozek ostanek toplega odseva mize ali rumen rob v senci lahko po
-    # poravnavi ustvari vrsto lažnih pik. Na tem pasu izločimo le močno
-    # rumene piksle. Veljavna površina in modri robni odtisi ostanejo celi.
-    jedro_roba = np.ones((5, 5), np.uint8)
+    # Pri zasuku in interpolaciji nastanejo tudi svetli, skoraj nevtralni
+    # ostanki podlage. Upoštevaj konturo alfe, vključno s poševnimi rezi.
+    # Odstrani le sumljivo zaznavo. Merilna površina se pri tem ne spremeni.
+    rob_px = min(12, max(2, math.ceil(2.25 * max(faktor_loc, math.sqrt(povecava_povrsine)))))
+    jedro_roba = np.ones((2 * rob_px + 1, 2 * rob_px + 1), np.uint8)
     pas_roba = cv2.erode(maska_listica, jedro_roba, borderType=cv2.BORDER_CONSTANT, borderValue=0) == 0
-    surova_maska[pas_roba & (b_lab >= 146) & (slika_rgb[:, :, 1] > slika_rgb[:, :, 2])] = 0
+    r, g, b = cv2.split(slika_rgb)
+    rumen_rob = (b_lab >= 146) & (g > b)
+    primes = (b_lab >= 126) & (cv2.min(r, g) >= b) & (cv2.min(r, g) >= 32)
+    # Skoraj črna ali siva lisa, ki seže s papirja do roba, ima v
+    # notranjosti oporo. Ohranimo njen rob tudi pri nizki nasičenosti.
+    opora = surova_maska.copy()
+    opora[pas_roba | (signal < 1.6 * prag_jedro)] = 0
+    cv2.dilate(opora, jedro_roba, dst=opora)
+    surova_maska[pas_roba & (rumen_rob | (primes & (opora == 0)))] = 0
+    del opora
+    del pas_roba, rumen_rob, primes, r, g, b
 
     del smerni_odziv, dog_srednji, gladko_rob, ni_halo_drobni
 
@@ -1958,16 +2047,17 @@ def analiziraj_kapljice(izoliran_rgba, umeritev, obcutljivost=None):
         )
     _izloci_robne_crte(surova_maska, slika_rgb, maska_listica, faktor_loc)
 
-    # Prag velja tudi za podolgovate odtise. Brez predhodnega zaokroževanja površine.
-    min_povrsina_px = max(1.0, prag_50_um(px_na_mm_x, px_na_mm_y)) if umerjeno else 1.0
-
-    # Referenčni signal polnega jedra za izločanje podpikselsko razmazanih pik (< 50 μm)
     ref_jedro_sig = None
-    if umerjeno and min_povrsina_px > 1.5:
+    if umerjeno:
         mocni_piksli = signal[veljavni_indeksi & (signal >= (prag_jedro * 2.5))]
         if mocni_piksli.size >= 40:
+            ref_jedro_sig = float(np.clip(np.percentile(mocni_piksli, 90), 110 * skala, 220 * skala))
+        del mocni_piksli
+        if majhen_prag:
+            # Na skoraj praznem lističu jakosti nekaj šibkih pik ne smemo
+            # uporabiti kot jakost polnega jedra. Izhajamo iz svetlosti papirja.
             ref_jedro_sig = float(
-                np.clip(np.percentile(mocni_piksli, 90), 110.0 * skala, 220.0 * skala)
+                np.clip(ref_jedro_sig or 0.89 * referenca, 0.88 * referenca, 0.96 * referenca)
             )
 
     prag_vecji_komp = int(round(12.0 * (faktor_loc**2)))
@@ -1975,11 +2065,28 @@ def analiziraj_kapljice(izoliran_rgba, umeritev, obcutljivost=None):
     jedro_razsiritve = np.ones((3, 3), dtype=np.uint8)
     st_oznak, oznake, statistika, _ = cv2.connectedComponentsWithStats(surova_maska, connectivity=8)
 
+    zavrni = np.zeros(st_oznak, dtype=bool)
+    if umerjeno and not redka_rumena and (majhen_prag or referenca < 150):
+        zavrni = _preveri_drobne(
+            oznake,
+            statistika,
+            signal,
+            padec_barva,
+            b_lab,
+            med_b_cisto,
+            referenca,
+            sum_papirja,
+            faktor_loc,
+            povecava_povrsine,
+            majhen_prag,
+        )
     veljavne_oznake = np.zeros(st_oznak, dtype=bool)
     stevilo_odtisov = 0
     povrsina_kapljic_px = 0
 
     for i in range(1, st_oznak):
+        if zavrni[i]:
+            continue
         povrsina = int(statistika[i, cv2.CC_STAT_AREA])
         x0 = int(statistika[i, cv2.CC_STAT_LEFT])
         y0 = int(statistika[i, cv2.CC_STAT_TOP])
@@ -1990,24 +2097,17 @@ def analiziraj_kapljice(izoliran_rgba, umeritev, obcutljivost=None):
         krajsa_k = max(1, min(sirina_komp, visina_komp))
         je_podolgovat = (daljsa_k >= min_dolzina_podolgovat) and ((daljsa_k / float(krajsa_k)) >= 2.2)
 
-        if povrsina < min_povrsina_px:
+        # Pri pragu malo nad enim pikslom lahko osrednja točka sega
+        # v delno prekrite sosede pod pragom binarizacije.
+        if povrsina < min_povrsina_px and not majhen_prag:
             continue
-
         komp_maska = oznake[y0 : y0 + visina_komp, x0 : x0 + sirina_komp] == i
 
-        if povrsina < povecava_povrsine:
-            del_roba = sibek_rob[y0 : y0 + visina_komp, x0 : x0 + sirina_komp]
-            if np.all(del_roba[komp_maska]):
-                continue
-
-        # Fotometrična zaščita: podpikselsko razmazana 1–2 px pika ima nizko efektivno površino,
-        # medtem ko fizično širši bledi odtisi (≥ 50 μm) preidejo prek pogoja FWHM.
         if (
             umerjeno
-            and (not je_podolgovat)
-            and (min_povrsina_px > 1.5)
-            and (povrsina < prag_vecji_komp)
-            and (ref_jedro_sig is not None)
+            and (majhen_prag or not je_podolgovat)
+            and povrsina < max(prag_vecji_komp, 6 * povecava_povrsine)
+            and ref_jedro_sig is not None
         ):
             y1_e = max(0, y0 - 1)
             y2_e = min(h, y0 + visina_komp + 1)
@@ -2019,17 +2119,40 @@ def analiziraj_kapljice(izoliran_rgba, umeritev, obcutljivost=None):
             razsirjena = (cv2.dilate(komp_v_oknu, jedro_razsiritve) > 0) & (
                 (oz_okno == 0) | (oz_okno == i)
             )
-            sig_polni = sig_okno[razsirjena & (sig_okno >= prag_drobni)]
-            efektivna_povrsina = float(np.sum(sig_polni)) / ref_jedro_sig
-            vrh_komp = float(np.max(sig_polni)) if sig_polni.size else 0.0
-            fwhm_px = int(np.sum(sig_polni >= (0.50 * vrh_komp)))
-            je_sirok_bled_odtis = (
-                fwhm_px >= max(4, int(math.ceil(min_povrsina_px * 1.4)))
-                and daljsa_k >= 3
-                and krajsa_k >= 3
-            )
-            if efektivna_povrsina < (min_povrsina_px * 0.90) and not je_sirok_bled_odtis:
-                continue
+            if majhen_prag:
+                # Iz okolice vštej le šibkejši prehod naše lise. Močan sosed
+                # ali vrzel med dvema lisama ne smeta prispevati k njeni površini.
+                vrh_komp = float(np.max(sig_okno[komp_v_oknu > 0]))
+                robni_prag = max(0.28 * prag_drobni, 2.5 * sum_papirja)
+                okolica = razsirjena & (oz_okno == 0) & (sig_okno >= robni_prag) & (sig_okno < vrh_komp)
+                if (
+                    povrsina < min_povrsina_px
+                    and np.sum(sig_okno[okolica]) < (prag_fizicni - povrsina) * ref_jedro_sig
+                ):
+                    continue
+                sig_polni = sig_okno[okolica | (komp_v_oknu > 0)]
+                fwhm_px = np.count_nonzero(sig_okno[komp_v_oknu > 0] >= 0.50 * vrh_komp)
+                dovolj_sirok = krajsa_k >= 3 and fwhm_px >= max(6, 5 * povecava_povrsine)
+                dovolj_dolg = je_podolgovat and fwhm_px >= max(4, 4 * povecava_povrsine)
+                # En piksel lahko prispeva največ eno enoto. Majhna toleranca
+                # zajame izgube na robu signala pri vzorčenju drobnih odtisov.
+                efektivna = float(np.sum(np.minimum(sig_polni, ref_jedro_sig))) / ref_jedro_sig
+                if efektivna < (0.95 if povecava_povrsine > 1.05 else 0.92) * prag_fizicni and not (
+                    dovolj_sirok or dovolj_dolg
+                ):
+                    continue
+            else:
+                sig_polni = sig_okno[razsirjena & (sig_okno >= prag_drobni)]
+                efektivna_povrsina = float(np.sum(sig_polni)) / ref_jedro_sig
+                vrh_komp = float(np.max(sig_polni)) if sig_polni.size else 0.0
+                fwhm_px = int(np.sum(sig_polni >= (0.50 * vrh_komp)))
+                je_sirok_bled_odtis = (
+                    fwhm_px >= max(4, int(math.ceil(min_povrsina_px * 1.4)))
+                    and daljsa_k >= 3
+                    and krajsa_k >= 3
+                )
+                if efektivna_povrsina < (min_povrsina_px * 0.90) and not je_sirok_bled_odtis:
+                    continue
 
         if ima_barvni_kontrast:
             barva_izsek = padec_barva[y0 : y0 + visina_komp, x0 : x0 + sirina_komp]
