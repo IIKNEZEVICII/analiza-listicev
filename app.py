@@ -410,6 +410,8 @@ def _nacin(listic):
 
 
 def _podpis(listic):
+    if listic.get("skupno") is not None:
+        return (_podpis_izreza(listic), *listic["skupno"])
     nacin = _nacin(listic)
     return (
         _podpis_izreza(listic),
@@ -457,10 +459,7 @@ def _analiza(listic, viri):
 
 def _vrstica(listic, rezultat, parametri):
     _, _, u, stevilo, gostota, pokritost = rezultat
-    nacin = _nacin(listic)
-    opis = NACINI[nacin]
-    if nacin == "sirina":
-        opis += " · " + ("daljša" if listic["daljsa"] else "krajša")
+    opis = _opis_umerjanja(listic)
     return {
         "Št.": listic["st"],
         "Ime lističa": listic["ime"],
@@ -475,7 +474,7 @@ def _vrstica(listic, rezultat, parametri):
         "Krajša (px/mm)": u.izvirna_y if u else None,
         "Umerjanje": opis,
         "Prag (µm)": 50 if u else None,
-        "Občutljivost (%)": None if u else listic["obc"],
+        "Občutljivost (%)": None if u else _podpis(listic)[3],
         "Izrez": "Samodejni" if listic["avto"] else "Ročni",
         "Vir": st.session_state.viri[listic["vir"]]["ime"],
         **parametri,
@@ -562,7 +561,7 @@ def _imena_in_izbor(vsi):
                     "Št.": i,
                     "Ime lističa": listic["ime"],
                     "Vir": stanje.viri[listic["vir"]]["ime"],
-                    "Način": NACINI[_nacin(listic)],
+                    "Način": _opis_umerjanja(listic),
                     "Izrez": "Samodejni" if listic["avto"] else "Ročni",
                 }
                 for i, listic in vsi.items()
@@ -682,11 +681,73 @@ def _rocni(listic, rgb):
         st.caption("Do premika oglišč ostane merilna površina enaka samodejnemu izrezu.")
 
 
+def _skupno_umerjanje(vsi, izbor):
+    """Skupna nastavitev ne prepiše ročnih nastavitev posameznih lističev."""
+    skupno = None
+    zagon = False
+    if len(vsi) > 1:
+        moznosti = {
+            "loceno": "Za vsak listič posebej",
+            "standard": NACINI["standard"],
+            "dolzina": NACINI["dolzina"],
+            "sirina": NACINI["sirina"] + " · krajša stranica",
+            "sirina_daljsa": NACINI["sirina"] + " · daljša stranica",
+            "poljubno": NACINI["poljubno"],
+        }
+        k = st.session_state.uvoz
+        levo, desno = st.columns([3, 2], vertical_alignment="bottom")
+        izbrano = levo.selectbox(
+            "Umerjanje za vse vključene lističe",
+            list(moznosti),
+            format_func=moznosti.get,
+            key=f"paket_umerjanje_{k}",
+            help="Izberite znano stranico enkrat za ves paket. Ob vrnitvi na ločeno umerjanje se obnovijo posamezne nastavitve.",
+        )
+        if izbrano != "loceno":
+            daljsa = izbrano == "sirina_daljsa"
+            obc = 75
+            if izbrano == "poljubno":
+                obc = levo.slider("Občutljivost za ves paket (%)", 1, 100, 75, key=f"paket_obc_{k}")
+            skupno = ("sirina" if daljsa else izbrano, daljsa, obc)
+        zagon = desno.button(
+            f"Analiziraj in shrani vse ({len(izbor)})",
+            disabled=not izbor,
+            type="primary",
+            **_POLNA_SIRINA_KWARGS,
+        )
+        if skupno is None:
+            st.caption(
+                "Za skupno umerjanje izberite znano mero zgoraj. Vsak listič ohrani svoje ime in izrez."
+            )
+        elif izbrano == "poljubno":
+            st.caption("Paket brez znane mere bo obdelan brez gostote in praga 50 µm.")
+        else:
+            st.caption(
+                "Merilo se izračuna iz izbrane mere za vsak izrez posebej. Imena in ročni izrezi ostanejo enaki."
+            )
+    for listic in vsi.values():
+        listic["skupno"] = skupno if listic["vkljucen"] else None
+    return zagon
+
+
+def _opis_umerjanja(listic):
+    _, nacin, daljsa, _ = _podpis(listic)
+    if nacin == "sirina":
+        return NACINI[nacin] + (" · daljša" if daljsa else " · krajša")
+    return NACINI[nacin]
+
+
 def _umerjanje(listic, slika):
     i = listic["st"]
     h, w = slika.shape[:2]
     razmerje = max(h, w) / min(h, w)
     verjetno = je_standardni(w, h)
+    if listic.get("skupno") is not None:
+        st.caption(f"Izrez {max(h, w)} × {min(h, w)} px · razmerje {_fmt(razmerje)}")
+        st.markdown("**Skupno umerjanje**  " + _opis_umerjanja(listic))
+        if listic["skupno"][0] == "standard" and not verjetno:
+            st.warning("Razmerje stranic odstopa od standardnega. Preverite skupno umerjanje.")
+        return
     predlog = (
         "Verjetno standardni listič."
         if verjetno
@@ -1027,6 +1088,9 @@ vsi = {listic["st"]: listic for vir in stanje.viri.values() for listic in vir["l
 if vsi:
     st.divider()
     st.subheader(f"Lističi · {len(vsi)}")
+    izbor = [listic for listic in vsi.values() if listic["vkljucen"]]
+    zagon_paketa = _skupno_umerjanje(vsi, izbor)
+    izid_paketa = st.container()
     imena_mesto = st.container()
     izbrani = _izbira(vsi)
     pregled_mesto = st.container()
@@ -1037,15 +1101,8 @@ if vsi:
     # Manjšo sliko obdržimo med paketom. Na koncu zaradi obrisa ni
     # treba znova dekodirati celotnega izbranega skena.
     predogled = _slika_za_pregled(izbrani["vir"], viri)
-    izbor = [listic for listic in vsi.values() if listic["vkljucen"]]
-    if len(vsi) > 1:
-        st.divider()
-        st.caption(
-            "Za vsak listič veljajo njegovo ime, izrez in umerjanje. Za ves paket veljajo trenutno izbrani parametri leta. Lističi brez znane mere bodo brez gostote in praga 50 µm."
-        )
-        if st.button(
-            f"Analiziraj in shrani vse ({len(izbor)})", disabled=not izbor, **_POLNA_SIRINA_KWARGS
-        ):
+    if zagon_paketa:
+        with izid_paketa:
             _paket(izbor, viri, izbrani_parametri)
     # Na vrhu strani je že rezerviran prostor. Najprej preberemo nova
     # oglišča in način, šele nato izrišemo pregled in tabelo imen.
