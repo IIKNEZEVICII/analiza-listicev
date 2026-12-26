@@ -15,6 +15,10 @@ from slike import (
     NACINI,
     _imenik_komponente,
     _pomanjsaj,
+    _pripravi_predogled_b64,
+    oznaci_izlocitev,
+    preveri_poteze,
+    upostevaj_izlocitev,
     izrezi_listic_rocno,
     izrezi_najdbo,
     je_standardni,
@@ -228,7 +232,7 @@ def _ustvari_excel_bajte(tabela_df):
                     celica.data_type = "s"  # Imena in viri so besedilo, tudi ob začetnem enačaju.
                 if vrednost is not None:
                     max_dolzina = max(max_dolzina, len(str(vrednost)))
-                    if stolpec in ("Št.", "Število odtisov") and isinstance(vrednost, (int, float)):
+                    if stolpec in ("Št.", "Število odtisov", "Št. odtisov pred izločitvijo") and isinstance(vrednost, (int, float)):
                         celica.number_format = "0"
                     elif stolpec in DECIMALNI and isinstance(vrednost, (int, float)):
                         celica.number_format = "0.00"
@@ -239,8 +243,12 @@ def _ustvari_excel_bajte(tabela_df):
     return excel_buffer.getvalue()
 
 
-BESEDILO = {"Ime lističa", "Umerjanje", "Izrez", "Vir"}
+BESEDILO = {"Ime lističa", "Umerjanje", "Izrez", "Vir", "Opomba"}
 DECIMALNI = {
+    "Izločeno (%)",
+    "Izločeno (cm²)",
+    "Odtisi / cm² pred izločitvijo",
+    "Pokritost pred izločitvijo (%)",
     "Odtisi / cm²",
     "Pokritost (%)",
     "Daljša (mm)",
@@ -410,6 +418,10 @@ def _nacin(listic):
 
 
 def _podpis(listic):
+    return (*_podpis_meritve(listic), listic.get("poteze", ()), listic.get("opomba", ""))
+
+
+def _podpis_meritve(listic):
     if listic.get("skupno") is not None:
         return (_podpis_izreza(listic), *listic["skupno"])
     nacin = _nacin(listic)
@@ -450,14 +462,15 @@ def _analiza(listic, viri):
     """Ista trenutna nastavitev ne glede na način shranjevanja. Hranimo en rezultat."""
     stanje = st.session_state
     izvirnik, _ = _izrez(listic, viri)
-    podpis = _podpis(listic)
+    podpis = _podpis_meritve(listic)
     if stanje.podatki_analize is None or stanje.podatki_analize[0] != podpis:
         stanje.podatki_analize = None
         stanje.podatki_analize = podpis, obdelaj_listic(izvirnik, *podpis[1:])
-    return stanje.podatki_analize[1]
+    return upostevaj_izlocitev(stanje.podatki_analize[1], listic.get("poteze", ()))
 
 
-def _vrstica(listic, rezultat, parametri):
+def _vrstica(listic, analiza, parametri):
+    rezultat, primerjava, _ = analiza
     _, _, u, stevilo, gostota, pokritost = rezultat
     opis = _opis_umerjanja(listic)
     return {
@@ -480,6 +493,8 @@ def _vrstica(listic, rezultat, parametri):
         **parametri,
         "Površina okvira (cm²)": u.okvir_cm2 if u else None,
         "Veljavni delež (%)": 100 * u.povrsina_cm2 / u.okvir_cm2 if u else None,
+        "Opomba": listic.get("opomba", ""),
+        **primerjava,
     }
 
 
@@ -731,7 +746,7 @@ def _skupno_umerjanje(vsi, izbor):
 
 
 def _opis_umerjanja(listic):
-    _, nacin, daljsa, _ = _podpis(listic)
+    _, nacin, daljsa, _ = _podpis_meritve(listic)
     if nacin == "sirina":
         return NACINI[nacin] + (" · daljša" if daljsa else " · krajša")
     return NACINI[nacin]
@@ -855,7 +870,7 @@ def _paket(izbor, viri, parametri):
 
 
 @st.fragment
-def _oznacbe(slika, maska, u, podpis, ime):
+def _oznacbe(slika, maska, u, podpis, ime, izloceno):
     # Premik drsnika osveži le to sliko, brez ponovne razčlenitve celotnega skena.
     prosojnost = st.slider(
         "Prekrivnost označb (%)",
@@ -867,6 +882,7 @@ def _oznacbe(slika, maska, u, podpis, ime):
         help="0 % skrije masko. Pri 100 % so vsi zaznani odtisi prekriti z rdečo.",
     )
     oznacena = obarvaj_kapljice_rdece(slika, maska, prosojnost)
+    oznaci_izlocitev(oznacena, izloceno)
     st.image(prikaz_umerjanja(oznacena, u), output_format="PNG", **_POLNA_SIRINA_KWARGS)
     st.download_button(
         "Prenesi sliko z odtisi (.png)",
@@ -874,6 +890,157 @@ def _oznacbe(slika, maska, u, podpis, ime):
         file_name=f"{ime}_analiza.png",
         mime="image/png",
     )
+
+
+HTML_IZLOCITEV = """<!doctype html><html lang="sl"><meta charset="utf-8">
+<style>
+body{margin:0;font:14px/1.35 system-ui;color:#495f75} #panel{display:grid;gap:7px}
+nav,label{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+button{color:#19394c;background:#eef3f6;border:1px solid #c7d2db;border-radius:7px;font:inherit;
+font-weight:550;cursor:pointer;padding:7px 12px}
+button[aria-pressed=true]{color:white;background:#096656;border-color:#096656}
+button:disabled{opacity:.55;cursor:default}
+input{accent-color:#096656;max-width:28vw}
+canvas{display:block;width:100%;height:auto;touch-action:none;background:#181f25;
+cursor:crosshair;border-radius:5px}
+#msg{color:#ba402b}
+@media(prefers-color-scheme:dark){body{color:#b4c5d5}}
+</style>
+<body><main id="panel">
+<nav aria-label="Orodja za urejanje izločitve">
+<button data-tool="oval" aria-pressed="true">Elipsa</button>
+<button data-tool="izloci" aria-pressed="false">Čopič</button>
+<button data-tool="povrni" aria-pressed="false">Povrni del</button>
+<button id="undo" disabled>Razveljavi</button><button id="clear" disabled>Počisti</button>
+<label id="size" style="display:none">Premer <input type="range" min="1" max="35" value="7"></label>
+</nav>
+<canvas aria-label="Označite območje za izločitev"></canvas>
+<div id="hint"></div><div id="msg" role="status"></div>
+</main><script>
+const el=s=>document.querySelector(s), panel=el('#panel'), surface=el('canvas'),
+  ctx=surface.getContext('2d'), layer=document.createElement('canvas'), ink=layer.getContext('2d'),
+  photo=new Image(), size=el('input');
+let historyList=[], mode='oval', draft=null, active=null, ready=false;
+const send=(type,data)=>parent.postMessage({isStreamlitMessage:true,type:'streamlit:'+type,...data},'*');
+const fit=()=>send('setFrameHeight',{height:Math.ceil(panel.getBoundingClientRect().height)+4});
+new ResizeObserver(fit).observe(panel);
+function paint(p){
+  const [tool,width,pts]=p, w=surface.width-1, h=surface.height-1;
+  ink.globalCompositeOperation=tool==='povrni'?'destination-out':'source-over';
+  ink.fillStyle=ink.strokeStyle='#00e6db'; ink.lineJoin=ink.lineCap='round';
+  ink.lineWidth=width*Math.min(w+1,h+1);
+  ink.beginPath();
+  if(tool==='oval'){
+    ink.ellipse((pts[0]+pts[2])*w/2,(pts[1]+pts[3])*h/2,Math.abs(pts[2]-pts[0])*w/2,
+       Math.abs(pts[3]-pts[1])*h/2,0,0,2*Math.PI);
+    ink.fill();
+  } else if(pts.length===2){
+    ink.arc(pts[0]*w,pts[1]*h,ink.lineWidth/2,0,2*Math.PI); ink.fill();
+  } else {
+    ink.moveTo(pts[0]*w,pts[1]*h);
+    for(let i=2;i<pts.length;i+=2)ink.lineTo(pts[i]*w,pts[i+1]*h);
+    ink.stroke();
+  }
+}
+function draw(){
+  if(!ready)return;
+  const w=surface.width,h=surface.height;
+  ctx.drawImage(photo,0,0,w,h); ink.clearRect(0,0,w,h);
+  historyList.forEach(paint); if(draft)paint(draft);
+  ctx.globalAlpha=.6;ctx.drawImage(layer,0,0);ctx.globalAlpha=1;
+  el('#undo').disabled=el('#clear').disabled=!historyList.length;
+}
+function choose(next){
+  mode=next;
+  document.querySelectorAll('[data-tool]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.tool===mode)));
+  el('#size').style.display=mode==='oval'?'none':'flex';
+  el('#hint').textContent=mode==='oval'?'Povlecite od enega vogala do nasprotnega. Turkizno območje se izloči.':
+    (mode==='izloci'?'S čopičem označite del, ki ga želite izločiti.':'Povlecite po označenem delu, da ga vrnete v analizo.');
+  el('#msg').textContent='';
+}
+function save(){
+  draw();send('setComponentValue',{value:historyList});
+}
+document.querySelectorAll('[data-tool]').forEach(b=>b.onclick=()=>choose(b.dataset.tool));
+el('#undo').onclick=()=>{historyList.pop();el('#msg').textContent='';save()};
+el('#clear').onclick=()=>{historyList=[];el('#msg').textContent='';save()};
+function position(e){
+  const box=surface.getBoundingClientRect();
+  return [(e.clientX-box.left)/box.width,(e.clientY-box.top)/box.height]
+    .map(x=>Math.max(0,Math.min(1,Math.round(x*100000)/100000)));
+}
+surface.onpointerdown=e=>{
+  if(!ready || active!==null || e.button!==0)return;
+  if(historyList.length>=160){el('#msg').textContent='Za novo potezo najprej razveljavite prejšnjo.';return}
+  active=e.pointerId;surface.setPointerCapture(active);el('#msg').textContent='';
+  const pts=position(e); draft=[mode,Number(size.value)/100,mode==='oval'?[...pts,...pts]:pts];
+  draw();
+};
+function move(e){
+  if(e.pointerId!==active || !draft)return;
+  const pt=position(e), seq=draft[2];
+  if(draft[0]==='oval')seq.splice(2,2,...pt);
+  else if(seq.length<4000 && (pt[0]!==seq[seq.length-2]||pt[1]!==seq[seq.length-1]))seq.push(...pt);
+  draw();
+}
+surface.onpointermove=move;
+surface.onpointercancel=()=>{active=null;draft=null;draw()};
+surface.onpointerup=e=>{
+  if(e.pointerId!==active||!draft)return;
+  move(e);active=null;
+  const q=draft[2];
+  if(draft[0]!=='oval'||(Math.abs(q[0]-q[2])*surface.width>=1 && Math.abs(q[1]-q[3])*surface.height>=1)){
+    historyList.push(draft);
+  } else el('#msg').textContent='Za elipso povlecite čez območje.';
+  draft=null;save();
+};
+window.addEventListener('message',e=>{
+  if(e.source!==parent || e.data.type!=='streamlit:render'||ready)return;
+  const args=e.data.args;
+  historyList=args.initial||[];
+  photo.onload=()=>{
+    layer.width=surface.width=photo.naturalWidth;
+    layer.height=surface.height=photo.naturalHeight;
+    ready=true;draw();fit();
+  };
+  photo.src='data:image/jpeg;base64,'+args.photo;
+});
+choose('oval');send('componentReady',{apiVersion:1});
+</script></body></html>"""
+
+
+@st.cache_resource(show_spinner=False)
+def _urednik_izlocitve():
+    imenik = _imenik_komponente("izlocitev", HTML_IZLOCITEV)
+    return components.declare_component("izlocitev_wsp", path=imenik.name)
+
+
+def _uredi_izlocitev(listic, izvirnik):
+    i = listic["st"]
+    geometrija = _podpis_izreza(listic)
+    if listic.get("geometrija", geometrija) != geometrija:
+        if listic.get("poteze"):
+            st.warning("Izrez se je spremenil. Ponovno označite območje za izločitev.")
+        listic["poteze"] = ()
+        listic["verzija_izlocitve"] = listic.get("verzija_izlocitve", 0) + 1
+    listic["geometrija"] = geometrija
+    urejanje = st.toggle("Označi prstni odtis ali drug moteči del", key=f"oznaci_{i}")
+    if urejanje:
+        st.caption(
+            "Označite le sporni del. Vsaka poteza takoj posodobi meritev. "
+            "Z »Povrni del« lahko v območju ohranite jasno vidno kapljico. "
+            "Če se sledi prekrivajo in jih ni mogoče ločiti, dodajte opombo."
+        )
+        kljuc = f"izlocitev_{st.session_state.uvoz}_{i}_{listic.get('verzija_izlocitve', 0)}"
+        odgovor = _urednik_izlocitve()(
+            photo=_pripravi_predogled_b64(geometrija, izvirnik[:, :, :3]),
+            initial=listic.get("poteze", ()),
+            key=kljuc,
+        )
+        if odgovor is not None:
+            listic["poteze"] = preveri_poteze(odgovor)
+    elif listic.get("poteze"):
+        st.caption("Oznake za izločitev so shranjene. Za spremembo ponovno vključite urejanje.")
 
 
 def _samodejno_umerjanje(listic):
@@ -907,29 +1074,52 @@ def _listic(listic, viri, parametri):
     if pregled is not None:
         with st.expander("Preveri konturo samodejnega izreza"):
             st.image(pregled, **_POLNA_SIRINA_KWARGS)
+    _uredi_izlocitev(listic, izvirnik)
     nastavitve, prikaz = st.columns([2, 3], gap="large")
     with nastavitve:
         _umerjanje(listic, izvirnik)
     with st.spinner("Analiziram odtise …"):
-        rezultat = _analiza(listic, viri)
+        analiza = _analiza(listic, viri)
+    rezultat, primerjava, izloceno = analiza
     slika, maska, u, stevilo, gostota, pokritost = rezultat
     with nastavitve:
         _meritve(u)
+        kljuc = f"opomba_{i}_{stanje.uvoz}"
+        st.text_input(
+            "Opomba k meritvi",
+            listic.get("opomba", ""),
+            key=kljuc,
+            placeholder="Npr. prstni odtis levo zgoraj",
+            max_chars=250,
+            on_change=_nastavitev,
+            args=(listic, "opomba", kljuc),
+        )
+        if izloceno is not None:
+            delez = primerjava["Izločeno (%)"]
+            mera = f" · {_fmt(primerjava['Izločeno (cm²)'])} cm²" if u else ""
+            st.info(f"Izločeni del · {_fmt(delez)} %{mera}")
+            if not listic.get("opomba"):
+                st.caption("Za sledljivost je priporočljivo vpisati razlog izločitve.")
     with prikaz:
         st.markdown("**Pregled zaznanih odtisov**")
         ime = re.sub(r"[^\w. -]+", "_", listic["ime"]).strip(". ") or str(i)
-        _oznacbe(slika, maska, u, _podpis(listic), ime)
+        _oznacbe(slika, maska, u, _podpis(listic)[:-1], ime, izloceno)
         stolpci = st.columns(3 if u else 2)
         stolpci[0].metric("Vsi odtisi", str(stevilo))
         if u:
             stolpci[1].metric("Odtisi / cm²", _fmt(gostota))
         stolpci[-1].metric("Pokritost", f"{_fmt(pokritost)} %")
+        if izloceno is not None:
+            prej = primerjava["Št. odtisov pred izločitvijo"]
+            prej_p = _fmt(primerjava["Pokritost pred izločitvijo (%)"])
+            prej_g = f" · {_fmt(primerjava['Odtisi / cm² pred izločitvijo'])} odtisov/cm²" if u else ""
+            st.caption(f"Pred izločitvijo · število odtisov {prej}{prej_g} · pokritost {prej_p} %.")
         if pokritost >= 85:
             st.warning(
                 "Zelo velika pokritost. Pri redkih rumenih delih je ocena ozadja manj zanesljiva. Zlite odtise lahko aplikacija prešteje skupaj."
             )
         if st.button("Shrani v preglednico", type="primary", **_POLNA_SIRINA_KWARGS):
-            _shrani([_vrstica(listic, rezultat, parametri)])
+            _shrani([_vrstica(listic, analiza, parametri)])
             stanje.shranjeno[i] = _podpis(listic)
             st.toast(f"Shranjeno · {listic['ime']}")
 
@@ -993,7 +1183,7 @@ def _rezultati(vsi):
     ]
     if spremenjeni:
         st.warning(
-            "Po spremembi izreza ali umerjanja ponovno shranite lističe št. "
+            "Po spremembi nastavitev ali opombe ponovno shranite lističe št. "
             + ", ".join(spremenjeni)
             + ". Preglednica vsebuje zadnje shranjene meritve."
         )
@@ -1004,7 +1194,15 @@ def _rezultati(vsi):
         stanje.osnova,
         num_rows="fixed",
         hide_index=True,
-        disabled=["Št."],
+        disabled=[
+            "Št.",
+            "Opomba",
+            "Izločeno (%)",
+            "Izločeno (cm²)",
+            "Št. odtisov pred izločitvijo",
+            "Odtisi / cm² pred izločitvijo",
+            "Pokritost pred izločitvijo (%)",
+        ],
         column_config=oblike,
         key=kljuc,
         on_change=_uredi_rezultate,
