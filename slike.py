@@ -1889,6 +1889,56 @@ def _svetli_razmazi(rgb, cisto, veljavni, b_lab, med_b, padec, barva, faktor, po
     return rezultat
 
 
+def _izloci_svetle_vrzeli(maska, b_lab, med_b, signal, barva, referenca, merilo):
+    """Ohrani rumeno sredino obročastega odtisa in vrzeli, ki jih lahko prekrije obnova bledih sledi."""
+    if med_b < 150 or referenca < 90:
+        return
+    jedro = (
+        (maska > 0)
+        & (b_lab <= min(130, med_b - 26))
+        & (signal >= 0.4 * referenca)
+        & (barva >= 0.34 * referenca)
+    )
+    if np.count_nonzero(jedro) < 15 * merilo**2:
+        return
+    # Ločimo sklenjene modre obroče od sledi, ki le ležijo blizu temne lise.
+    modro = jedro.astype(np.uint8) * 255
+    zunaj = cv2.copyMakeBorder(modro, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+    cv2.floodFill(zunaj, None, (0, 0), 255)
+    znotraj = zunaj[1:-1, 1:-1] == 0
+    del zunaj
+    # Razpona 0,5 in 1,6 mm. Širša okolica zajame tudi delno odprte obroče.
+    ozko = max(5, round(10 * merilo) | 1)
+    siroko = max(15, round(32 * merilo) | 1)
+    okolica = cv2.blur(modro, (ozko, ozko))
+    znotraj |= cv2.blur(modro, (siroko, siroko)) >= 94
+    bledo = (b_lab >= 136) & (signal < 0.43 * referenca) & (barva < 0.42 * referenca)
+    # Ne režemo zgolj vmesnega pasu, ker bi šibek zunanji rob ostal
+    # kot samostojen lok. Preverimo celoten povezan del šibke obrobe.
+    obrobje = (b_lab >= 146) & (signal < 0.28 * referenca) & (barva < 0.28 * referenca)
+    kandidati = (maska > 0) & ((znotraj & bledo) | obrobje)
+    if not kandidati.any():
+        return
+    # Samostojnih bledih odtisov ne odstranimo zgolj zaradi bližine.
+    n, oznake = cv2.connectedComponents(maska)
+    vsebuje_modro = np.bincount(oznake[jedro], minlength=n) >= 5 * merilo**2
+    povezani = vsebuje_modro[oznake]
+    kandidati &= povezani
+    if not kandidati.any():
+        return
+    del oznake
+    n, deli = cv2.connectedComponents(kandidati.astype(np.uint8))
+    stik = np.bincount(deli[kandidati & ((okolica >= 22) | znotraj)], minlength=n)
+    izven = cv2.dilate(modro, np.ones((ozko * 2 + 1, ozko * 2 + 1), np.uint8)) == 0
+    samostojni = np.bincount(deli[kandidati & izven & ~znotraj], minlength=n)
+    odstrani = (stik > 0) & (samostojni < 15 * merilo**2)
+    odstrani[0] = False
+    rez = odstrani[deli]
+    maska[rez] = 0
+    # Označi stik z rezom samo za prej povezane dele iste lise.
+    return povezani & (cv2.dilate(rez.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0)
+
+
 def _obnovi_blede_odtise(maska, rgb, b_lab, padec_barva, med_b, veljavni, faktor):
     """Obnovi večje enotne svetle lise po barvi, če se je svetlostni signal razdrobil.
 
@@ -2316,6 +2366,12 @@ def analiziraj_kapljice(izoliran_rgba, umeritev, obcutljivost=None):
         )
     if razmazi is not None:
         surova_maska[razmazi] = 255
+    ob_rezu = None
+    # Pri več kot dvakratni linearni povečavi imajo šibki robovi premalo izvirnih vzorcev.
+    if ima_barvni_kontrast and not redka_rumena and povecava_povrsine <= 4.0:
+        ob_rezu = _izloci_svetle_vrzeli(
+            surova_maska, b_lab, med_b_cisto, signal, padec_barva, referenca, faktor_loc
+        )
     _izloci_senco_skenerja(slika_rgb, maska_listica, surova_maska)
     _izloci_robne_crte(surova_maska, slika_rgb, maska_listica, faktor_loc)
 
@@ -2370,6 +2426,22 @@ def analiziraj_kapljice(izoliran_rgba, umeritev, obcutljivost=None):
                 zavrni[i] = True
         del rob
     del razmazi
+    if ob_rezu is not None:
+        # Izloči le drobce pravkar odcepljene šibke obrobe brez lastnega
+        # izrazitega barvnega ali svetlostnega vrha.
+        for i in np.unique(oznake[ob_rezu]):
+            if not i or statistika[i, cv2.CC_STAT_AREA] > 18 * faktor_loc**2:
+                continue
+            x, y, dx, dy, _ = statistika[i]
+            okno = np.s_[y : y + dy, x : x + dx]
+            pike = oznake[okno] == i
+            if (
+                np.max(signal[okno][pike]) < 0.42 * referenca
+                and np.max(padec_barva[okno][pike]) < 0.38 * referenca
+                and np.min(b_lab[okno][pike]) > 136
+            ):
+                zavrni[i] = True
+        del ob_rezu
     veljavne_oznake = np.zeros(st_oznak, dtype=bool)
     stevilo_odtisov = 0
     povrsina_kapljic_px = 0
@@ -2480,6 +2552,103 @@ def obdelaj_listic(izvirnik, nacin, sirina_daljsa=False, obcutljivost=75):
         umeritev = umeritev.glede_na_masko(slika)
     maska, stevilo, gostota, pokritost = analiziraj_kapljice(slika, umeritev, obcutljivost)
     return slika, maska, umeritev, stevilo, gostota, pokritost
+
+
+def preveri_poteze(poteze):
+    """Koordinate so deleži poravnanega izreza, premer je delež krajše stranice."""
+    if not isinstance(poteze, (tuple, list)) or len(poteze) > 160:
+        raise ValueError("Preveč potez v izločitvi.")
+    zapis = []
+    for p in poteze:
+        if not isinstance(p, (tuple, list)) or len(p) != 3 or p[0] not in ("oval", "izloci", "povrni"):
+            raise ValueError("Neveljavna poteza.")
+        tip, premer, xy = p
+        if not isinstance(xy, (tuple, list)) or len(xy) % 2 or not 2 <= len(xy) <= 4000:
+            raise ValueError("Neveljavne koordinate izločitve.")
+        if tip == "oval" and len(xy) != 4:
+            raise ValueError("Označite obe skrajni točki elipse.")
+        if not all(isinstance(t, (int, float)) and 0 <= t <= 1 for t in (premer, *xy)):
+            raise ValueError("Koordinate so zunaj lističa.")
+        if not 0.005 <= premer <= 0.4:
+            raise ValueError("Neveljavna velikost čopiča.")
+        zapis.append((tip, premer, tuple(xy)))
+    return tuple(zapis)
+
+
+def _maska_izlocitve(slika, poteze):
+    h, w = slika.shape[:2]
+    izloceno = np.zeros((h, w), np.uint8)
+    for tip, premer, xy in preveri_poteze(poteze):
+        tocke = np.asarray(xy).reshape(-1, 2) * [w - 1, h - 1]
+        if tip == "oval":
+            sredina = tuple(tocke.mean(axis=0))
+            osi = tuple(np.abs(tocke[1] - tocke[0]))
+            if min(osi) >= 1:
+                cv2.ellipse(izloceno, (sredina, osi, 0), 255, -1)
+        else:
+            barva = 255 if tip == "izloci" else 0
+            r = max(1, round(0.5 * premer * min(h, w)))
+            pts = np.rint(tocke).astype(np.int32)
+            if len(pts) == 1:
+                cv2.circle(izloceno, tuple(pts[0]), r, barva, -1)
+            else:
+                cv2.polylines(izloceno, [pts], False, barva, 2 * r)
+    return cv2.bitwise_and(izloceno, _veljavna_maska(slika))
+
+
+def upostevaj_izlocitev(rezultat, poteze):
+    """Uporabi ročno označeno območje na že izmerjenem lističu, brez novega roba pri zaznavi."""
+    slika, maska, u, n, g, p = rezultat
+    podatki = {
+        "Izločeno (%)": 0.0,
+        "Izločeno (cm²)": 0.0 if u else None,
+        "Št. odtisov pred izločitvijo": n,
+        "Odtisi / cm² pred izločitvijo": g,
+        "Pokritost pred izločitvijo (%)": p,
+    }
+    if not poteze:
+        return rezultat, podatki, None
+    izloceno = _maska_izlocitve(slika, poteze)
+    manj = cv2.countNonZero(izloceno)
+    if manj == 0:
+        return rezultat, podatki, None
+    prej = cv2.countNonZero(_veljavna_maska(slika))
+    ostane = prej - manj
+    if ostane <= 0:
+        raise ValueError("Izločili ste celoten listič. Razveljavite zadnjo potezo ali počistite izbor.")
+
+    # V preostanku enega odtisa po izločitvi lahko nastane več delov.
+    # Ohranimo njegovo prvotno oznako, da se ne prišteje večkrat.
+    st, oznake = cv2.connectedComponents(maska, connectivity=8)
+    prizadeti = np.unique(oznake[izloceno > 0])
+    oznake[izloceno > 0] = 0
+    velikosti = np.bincount(oznake.ravel(), minlength=st)
+    obdrzi = velikosti > 0
+    obdrzi[0] = False
+    if u:
+        # Ne spreminjamo prvotne presoje praga pri nedotaknjenih odtisih.
+        prag = prag_50_um(*u.merilo(slika.shape))
+        obdrzi[prizadeti] &= velikosti[prizadeti] >= prag
+        podatki["Izločeno (cm²)"] = u.povrsina_cm2 * manj / prej
+        u = replace(u, povrsina_cm2=u.povrsina_cm2 * ostane / prej)
+    nova_maska = obdrzi[oznake].astype(np.uint8) * 255
+    podatki["Izločeno (%)"] = 100.0 * manj / prej
+    n = int(np.count_nonzero(obdrzi))
+    g = round(n / u.povrsina_cm2, 2) if u else None
+    p = round(100.0 * cv2.countNonZero(nova_maska) / ostane, 2)
+    return (slika, nova_maska, u, n, g, p), podatki, izloceno
+
+
+def oznaci_izlocitev(prikaz, izloceno):
+    """Turkizne črte označujejo izločeno površino tudi pri izvozu PNG."""
+    if izloceno is None:
+        return
+    h, w = izloceno.shape
+    y, x = np.ogrid[:h, :w]
+    razmik = max(8, round(min(h, w) / 38))
+    crte = ((x.astype(np.int32) + y.astype(np.int32)) % razmik) < max(2, razmik // 4)
+    rob = cv2.subtract(izloceno, cv2.erode(izloceno, np.ones((3, 3), np.uint8)))
+    prikaz[((izloceno > 0) & crte) | (rob > 0), :3] = [0, 230, 219]
 
 
 def obarvaj_kapljice_rdece(izoliran_rgba, maska, prosojnost_proc):
